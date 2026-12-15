@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Send and read local messages between Dark Factory project lanes."""
+
+import argparse
+import json
+import os
+import shlex
+from uuid import UUID
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from dark_factory import channel, tooling_requests
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Arguments may include message text or terminal control characters.
+        super().error("invalid arguments (see --help)")
+
+
+def print_cards(messages):
+    """Render literal text only. Keep the existing line format for pipes."""
+    if not sys.stdout.isatty() or os.environ.get("TERM") == "dumb":
+        return False
+    try:
+        from rich.console import Console
+        from rich.panel import Panel
+        from rich.text import Text
+    except ImportError:
+        return False
+    from datetime import datetime
+
+    console = Console()
+    if console.width < 40 or sys.stdout.encoding.lower() != "utf-8":
+        return False
+    if not messages:
+        console.print(Text("No messages.", style="dim"))
+    for index, message in enumerate(messages):
+        broadcast = message["to"] == "all"
+        accent = "magenta" if broadcast else "cyan"
+        heading = Text(message["sender"], style="bold")
+        heading.append("  →  ", style="dim")
+        heading.append("Broadcast" if broadcast else message["to"], style=accent)
+        timestamp = datetime.fromtimestamp(message["created"]).astimezone()
+        heading.append(timestamp.strftime("   %Y-%m-%d %H:%M:%S %Z"), style="dim")
+        # Never interpret terminal controls, bidi overrides or Rich markup.
+        body = "".join(c if c.isprintable() or c == "\n" else ascii(c)[1:-1]
+                       for c in message["text"].expandtabs(4))
+        content = Text()
+        content.append_text(heading)
+        content.append("\n\n" + body + "\n\n")
+        content.append("ID  " + message["id"], style="dim")
+        if message["acked_by"]:
+            content.append("\nAcknowledged by  " + ", ".join(message["acked_by"]), style="green")
+        if index:
+            console.print()
+        console.print(Panel(content, border_style=accent, padding=(0, 2),
+                            width=min(console.width, 100)))
+    return True
+
+
+def main():
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--project", required=True, help="project group ID")
+    parser.add_argument("--lane", required=True, help="your flow lane")
+    parser.add_argument("--json", action="store_true", help="emit JSON")
+    commands = parser.add_subparsers(dest="command", required=True)
+    send = commands.add_parser("send", help="send a message", allow_abbrev=False)
+    send.add_argument("--to", required=True, metavar="LANE|all")
+    send.add_argument("--once", metavar="KEY", help="reuse an identical prior notice for this sender and recipient")
+    send.add_argument("text")
+    inbox = commands.add_parser("inbox", help="read unacknowledged messages", allow_abbrev=False)
+    mode = inbox.add_mutually_exclusive_group()
+    mode.add_argument("--wait", action="store_true", help="block until unread messages arrive")
+    mode.add_argument("--notice", metavar="ID", help="read the newest unread messages through this notice")
+    history = commands.add_parser("history", help="read recent project messages", allow_abbrev=False)
+    ack = commands.add_parser("ack", help="acknowledge a received message", allow_abbrev=False)
+    ack.add_argument("id")
+    relay = commands.add_parser("relay", help="push new inbox notices to an idle supervisor", allow_abbrev=False)
+    relay.add_argument("--requests-only", action="store_true", help="wake DF maintenance only for tooling requests")
+    binding = relay.add_mutually_exclusive_group(required=True)
+    binding.add_argument("--codex-thread", metavar="UUID")
+    binding.add_argument("--hook", metavar="ABSOLUTE_EXECUTABLE")
+    status = commands.add_parser("relay-status", help="inspect the saved cursor and pending wakeup",
+                                 allow_abbrev=False)
+    status.add_argument("--require-bound", action="store_true", help="exit 1 without a live relay binding")
+    contact = commands.add_parser("df-agent", help="find the project orchestrator and DF maintenance agent")
+    for command in (contact, relay):
+        command.add_argument("--candidate", action="append", default=[], metavar="LANE=RANK",
+                             help="rank eligible project leads (higher wins). On relay, bind the winner as DF-orc-1")
+    request = commands.add_parser("request", help="ask DF maintenance for a tooling change or test")
+    request.add_argument("kind", choices=tooling_requests.KINDS)
+    request.add_argument("text")
+    request.add_argument("--key", help="stable retry key within the requesting lane")
+    request.add_argument("--blocking", action="store_true", help="prioritize a blocked task")
+    requests = commands.add_parser("requests", help="list project tooling requests, blockers first")
+    requests.add_argument("--all", action="store_true", help="include closed requests")
+    update = commands.add_parser("request-update", help="report progress and notify the requesting lane")
+    update.add_argument("id")
+    update.add_argument("status", choices=tooling_requests.STATES)
+    update.add_argument("note")
+    credit = commands.add_parser("credit-wait", help="schedule a durable reset check")
+    credit.add_argument("--until", required=True, help="ISO 8601 with UTC offset")
+    credit.add_argument("--scope", default="supervisor", help="supervisor or worker run ID")
+    credit.add_argument("--backup", help="lane to ask for cover")
+    credit.add_argument("--estimate", action="store_true", help="unconfirmed reset, no immediate cover")
+    watcher = commands.add_parser("credit-watch", help="watch a bound Claude JSONL for rejected usage")
+    watcher.add_argument("--claude-transcript", required=True, metavar="ABSOLUTE_JSONL")
+    watcher.add_argument("--backup")
+    watcher.add_argument("--scope", default="supervisor")
+    clear = commands.add_parser("credit-clear", help="cancel a credit wait by ID")
+    clear.add_argument("id")
+    waits = commands.add_parser("credit-status", help="list scheduled and unacknowledged credit checks")
+    for subcommand in (send, inbox, history, ack, status, contact, credit, clear, waits, request, requests, update):
+        subcommand.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                                help="emit JSON")
+    for subcommand in (inbox, history):
+        subcommand.add_argument("--limit", type=int, default=20, metavar="N",
+                                help=f"return at most N messages (default 20, maximum {channel.MAX_READ})")
+
+    args = parser.parse_args()
+    try:
+        if args.command == "df-agent":
+            from dark_factory import channel_relay
+            channel.validate_lane(args.lane)
+            owner = tooling_requests.OWNER
+            bound = channel_relay.status(args.project, owner)["bound"]
+            prefix = [str(Path(__file__).resolve()), "--project", args.project, "--lane", args.lane]
+            primary = channel.PROJECT_OWNER
+            lead = channel_relay.select_lead(args.project, args.candidate)
+            connected = lead["action"] == "keep"
+            message = shlex.join(prefix + ["send", "--to", primary, "TASK, evidence and decision needed"])
+            command = shlex.join(prefix + ["request", "investigate", "--blocking", "TASK and evidence"])
+            if args.json:
+                print(json.dumps(dict(project=args.project, orchestrator=primary, connected=connected, lead=lead,
+                                      message=message, maintenance=owner, maintenance_bound=bound, request=command)))
+            else:
+                print(primary, "• listener connected" if connected else "• listener offline")
+                if not connected:
+                    print(lead.get("question") or f"Bind {lead['selected']} as {primary} using its authorized session.")
+                print(message)
+                print(owner, "• listener connected" if bound else "• listener offline, requests persist")
+                print(command)
+            return 0
+        if args.command == "relay-status":
+            from dark_factory import channel_relay
+            result = channel_relay.status(args.project, args.lane)
+            lookup = [str(Path(__file__).resolve()), "--project", args.project, "--lane", args.lane,
+                      "inbox", "--limit", str(channel.MAX_READ)]
+            if result["pending"]:
+                lookup.extend(["--notice", result["pending"]])
+            result["inbox"] = shlex.join(lookup)
+            if args.json:
+                print(json.dumps(result))
+            else:
+                print("Relay bound" if result["bound"] else "No current relay binding detected")
+                print("Cursor", result["through"] if result["through"] is not None else "unset")
+                print("Pending notice", result["pending"] or "none")
+                print(result["inbox"])
+            return int(args.require_bound and not result["bound"])
+        if args.command == "relay":
+            from dark_factory import channel_relay
+            env = os.environ.copy()
+            env.pop("DF_SUPERVISOR_THREAD", None)
+            hook = args.hook
+            if args.codex_thread is not None:
+                try:
+                    thread = str(UUID(args.codex_thread))
+                except ValueError:
+                    parser.error("invalid thread")
+                if thread != args.codex_thread.lower():
+                    parser.error("invalid thread")
+                env["DF_SUPERVISOR_THREAD"] = thread
+                hook = str(Path(__file__).resolve().with_name("df-refill-codex"))
+            lane = args.lane
+            if args.candidate:
+                if args.requests_only:
+                    raise channel.ChannelError("lead selection requires an ordinary relay")
+                lead = channel_relay.select_lead(args.project, args.candidate)
+                if lead["action"] != "bind" or lead["selected"] != lane:
+                    raise channel.ChannelError(lead.get("question") or f"Selected lead is {lead['selected']}")
+                lane = channel.PROJECT_OWNER
+            return channel_relay.run(args.project, lane, hook, env, requests_only=args.requests_only)
+        from dark_factory import credit_wait
+        if args.command == "credit-watch":
+            return credit_wait.watch_claude(args.project, args.lane, args.claude_transcript,
+                                            args.backup, args.scope)
+        if args.command == "request":
+            result = tooling_requests.submit(args.project, args.lane, args.kind, args.text,
+                                             key=args.key, blocking=args.blocking)
+        elif args.command == "request-update":
+            result = tooling_requests.update(args.project, args.lane, args.id, args.status, args.note)
+        elif args.command == "requests":
+            rows = tooling_requests.listing(args.project, args.lane, args.all)
+            if args.json:
+                print(json.dumps(rows))
+            elif not rows:
+                print("No matching tooling requests.")
+            else:
+                for row in rows:
+                    priority = " • blocking" if row["blocking"] else ""
+                    print(f"{row['id']}  {row['lane']} • {row['kind']} • {row['status']}{priority}")
+                    print("  " + json.dumps(row["text"]))
+                    if row["note"]:
+                        print("  ↳ " + json.dumps(row["note"]))
+            return 0
+        elif args.command == "credit-wait":
+            result = credit_wait.schedule(args.project, args.lane, args.scope, args.until,
+                                          args.backup, args.estimate)
+        elif args.command == "credit-clear":
+            result = credit_wait.clear(args.project, args.lane, args.id)
+        elif args.command == "credit-status":
+            print(json.dumps(credit_wait.status(args.project, args.lane), indent=2))
+            return 0
+        elif args.command == "send":
+            result = channel.send(args.project, args.lane, args.to, args.text, once=args.once)
+        elif args.command == "ack":
+            result = channel.ack(args.project, args.lane, args.id)
+        elif args.command == "inbox":
+            if args.wait:
+                from dark_factory.channel_relay import wait_inbox
+                result = wait_inbox(args.project, args.lane, args.limit)
+            else:
+                result = channel.inbox(args.project, args.lane, args.limit, notice=args.notice)
+        else:
+            channel.validate_lane(args.lane)
+            result = channel.recent(args.project, args.limit)
+    except channel.ChannelError as error:
+        print(json.dumps({"error": str(error)}) if args.json else f"df-channel: {error}",
+              file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(result))
+    elif isinstance(result, dict):
+        print(result["id"])
+    elif not print_cards(result):
+        for message in result:
+            acked = ", ".join(message["acked_by"]) or "-"
+            print(f"{message['id']}  {message['created']}  {message['sender']} -> {message['to']}"
+                  f"  {json.dumps(message['text'])}  [acked by {acked}]")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

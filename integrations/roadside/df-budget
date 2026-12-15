@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Reserve shared Dark Factory host capacity from a project directory."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from dark_factory import budgets
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse errors can echo arguments, including a misplaced token.
+        raise budgets.BudgetError("invalid arguments, see df-budget --help")
+
+
+def main():
+    parser = Parser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    reserve = commands.add_parser("reserve", help="reserve capacity for a group")
+    reserve.add_argument("--group", required=True)
+    for resource in budgets.RESOURCES:
+        reserve.add_argument("--" + resource.replace("_", "-"), type=float)
+    commands.add_parser("list", help="list active reservations")
+    renew = commands.add_parser("renew", help="extend an active reservation from now")
+    release = commands.add_parser("release", help="release an active reservation")
+    for command in (renew, release):
+        command.add_argument("token", help="reservation token, or - to read it from stdin")
+    for command in (reserve, renew):
+        command.add_argument("--ttl", type=int, default=budgets.DEFAULT_TTL,
+                             help=f"seconds, 1–{budgets.MAX_TTL} (default: %(default)s)")
+    try:
+        args = parser.parse_args()
+        if args.command == "reserve":
+            resources = {key: value for key in budgets.RESOURCES if (value := getattr(args, key)) is not None}
+            result = budgets.reserve(args.group, ".", resources, ttl=args.ttl)
+        elif args.command == "list":
+            result = budgets.list_reservations()
+        else:
+            token = sys.stdin.readline(66).removesuffix("\n") if args.token == "-" else args.token
+            result = budgets.renew(token, ttl=args.ttl) if args.command == "renew" else budgets.release(token)
+    except (budgets.BudgetError, OSError, UnicodeError) as error:
+        print(json.dumps({"error": str(error)}), file=sys.stderr)
+        return 2
+    print(json.dumps(result, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

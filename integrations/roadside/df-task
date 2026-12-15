@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Initialize, register, claim and launch one Dark Factory task in an existing Git worktree."""
+import argparse
+from datetime import date
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+import df_common as df  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))
+from dark_factory.binary_lanes import AGENT_BRANCH  # noqa: E402
+from dark_factory.promotion import _git, _git_layout, _require_quiet  # noqa: E402
+from dark_factory.state import GIT_COMMIT_ID, RunStore, validate_project, worker_metadata  # noqa: E402
+from dark_factory.watch import read_heartbeat  # noqa: E402
+from dark_factory.work_queue import durable_json  # noqa: E402
+
+# These are the worker runtimes and defaults accepted by df-launch.
+DEFAULTS = {"codex": ("gpt-6.2-sol", "high"), "claude": ("sonnet", "high"),
+            "pi": ("deepseek/deepseek-flash", "max"), "claude-api": ("claude-sonnet-5-5", "xhigh")}
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("name")
+    parser.add_argument("--brief", type=Path, required=True)
+    parser.add_argument("--cwd", type=Path, required=True, help="existing linked task worktree")
+    parser.add_argument("--destination", type=Path, required=True, help="target checkout or primary checkout")
+    parser.add_argument("--target", required=True, help="local integration branch")
+    parser.add_argument("--group", required=True, help="project group ID and display name")
+    parser.add_argument("--outcome", required=True)
+    parser.add_argument("--check", action="append", metavar="PHASE",
+                        help="required check ID (repeatable, default: review)")
+    parser.add_argument("--runtime", choices=DEFAULTS, default="codex")
+    parser.add_argument("--openai-capacity-fallback", action="store_true",
+                        help="on a confirmed Codex capacity failure, make one capped Sonnet 5.5 API attempt")
+    parser.add_argument("--model")
+    parser.add_argument("--effort")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--foreground", action="store_true", help="supervise directly without systemd")
+    mode.add_argument("--detach", action="store_true",
+                      help="return after handing off to the managed launcher; retain launch.log in the run folder")
+    parser.add_argument("--dry-run", action="store_true", help="validate and print the project without creating a run")
+    parser.add_argument("--add-dir", action="append", default=[], metavar="DIR",
+                        help="additional directory to pass to df-launch (repeatable)")
+    parser.add_argument("--allow-temp", action="store_true",
+                        help="register a temporary run in an isolated fixture catalog")
+    parser.add_argument("--handoff-result", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--expected-head", help=argparse.SUPPRESS)
+    parser.add_argument("--expected-branch", help=argparse.SUPPRESS)
+    return parser.parse_args()
+
+
+def git_delivery(source, destination, target):
+    source_git, common = _git_layout(source)
+    if source_git == common:
+        raise ValueError("--cwd must be a linked task worktree")
+    destination_git, destination_common = _git_layout(destination)
+    if common != destination_common:
+        raise ValueError("--cwd and --destination must share the same Git repository")
+    branch = _git(source, "branch", "--show-current")
+    if not branch or branch == target:
+        raise ValueError("--cwd must be on a task branch distinct from --target")
+
+    entries = [entry.split("\0") for entry in _git(source, "worktree", "list", "--porcelain", "-z").split("\0\0")]
+    sources = [Path(lines[0].removeprefix("worktree ")).resolve() for lines in entries
+               if f"branch refs/heads/{branch}" in lines]
+    if sources != [source]:
+        raise ValueError(f"task branch {branch!r} must have exactly one checkout in the repository")
+
+    ref = f"refs/heads/{target}"
+    if destination_git == common:
+        # A primary checkout can name the repository when the target is checked out elsewhere.
+        matches = [Path(lines[0].removeprefix("worktree ")).resolve() for lines in entries if f"branch {ref}" in lines]
+        if len(matches) != 1:
+            raise ValueError(f"--target {target!r} must have exactly one checkout in the repository")
+        destination = matches[0]
+    if not destination.is_dir() or _git_layout(destination)[1] != common or (
+            _git(destination, "branch", "--show-current") != target):
+        raise ValueError(f"target worktree {destination} must be on {target!r} in the same repository")
+    if source.is_relative_to(destination) or destination.is_relative_to(source):
+        raise ValueError("task and target checkouts must be separate")
+
+    try:
+        base = _git(source, "merge-base", "--all", "HEAD", ref)
+    except ValueError as error:
+        raise ValueError(f"cannot find a merge base for {branch!r} and {target!r}: {error}") from error
+    if not GIT_COMMIT_ID.fullmatch(base):
+        raise ValueError(f"{branch!r} and {target!r} must have one unambiguous merge base")
+    delivery = {"adapter": "git", "source": str(source), "destination": str(destination),
+                "branch": branch, "target_branch": target, "expected_base": base}
+    return delivery, common
+
+
+def writable_directory(path):
+    ancestor = next(p for p in (path, *path.parents) if p.exists())
+    if not ancestor.is_dir() or not os.access(ancestor, os.W_OK | os.X_OK):
+        raise ValueError(f"cannot write to directory {path}")
+
+
+def check_run_name(docs, name):
+    for path in docs.glob("*-factory"):
+        # df-launch finds a run by suffix. Reject names that could redirect either task.
+        match = re.fullmatch(r"\d{4}-\d{2}-\d{2}-(.+)-factory", path.name)
+        if path.name.endswith(f"-{name}-factory") or (match and name.endswith(f"-{match[1]}")):
+            raise ValueError(f"run name {name!r} conflicts with {path}")
+
+
+def reserve_run_folder(folder, name):
+    docs = folder.parent
+    docs.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(docs, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Serialize the name check and reservation, including overlapping suffixes.
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        check_run_name(docs, name)
+        folder.mkdir()
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def factory(folder, *args):
+    result = df.factory(folder, *args)
+    if result.returncode:
+        raise ValueError(f"{args[0]} failed (exit {result.returncode}):\n{result.stdout}{result.stderr}".rstrip())
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+
+
+def unstarted(folder, claim):
+    store = RunStore(folder / "run")
+    state = store.snapshot()
+    task = state["tasks"][claim["task_id"]]
+    attempt = claim["attempt_id"]
+    if task["status"] != "running" or task["current_attempt"] != attempt:
+        return False
+    heartbeat = read_heartbeat(store, attempt)
+    if heartbeat and heartbeat.get("pid"):
+        return False
+
+    launches = {}
+    for event in state["events"]:
+        if event.get("attempt_id") != attempt:
+            continue
+        if "process" in event:
+            return False
+        if event["type"] == "claim":
+            continue
+        launch = event.get("launch")
+        if not launch:
+            return False
+        launches[launch["id"]] = launch
+    return all(launch.get("outcome") == "did-not-start" for launch in launches.values())
+
+
+def interrupt_unstarted(folder, claim, reason):
+    handoffs = folder / "handoffs"
+    try:
+        # Use the same attempt lock as the managed launcher while checking and recording.
+        with (handoffs / f".launch-{claim['attempt_id']}.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            if any(handoffs.glob("*.json.tmp")) or not unstarted(folder, claim):
+                return
+            df.record(folder, "launch-interrupted", {
+                "type": "interrupt", "task_id": claim["task_id"], "attempt_id": claim["attempt_id"],
+                "confirmed_stopped": True, "reason": reason,
+            })
+    except (OSError, ValueError, SystemExit) as error:
+        print(f"df-task: launch interruption was not confirmed in the journal: {error}", file=sys.stderr)
+
+
+def reject_before_reservation(path, name, reason, *, code=None):
+    if path and path.is_absolute() and re.fullmatch(r"handoff-[0-9a-f]{32}\.json", path.name):
+        receipt = {"outcome": "rejected-before-reservation", "name": name, "reason": str(reason)}
+        if code:
+            receipt["code"] = code
+        try:
+            durable_json(path, receipt)
+        except OSError as error:
+            print(f"df-task: could not record handoff rejection: {error}", file=sys.stderr)
+    sys.exit(f"df-task: {reason}")
+
+
+def launch_task(folder, project, claim, command, *, allow_temp, detach, handoff_result=None, expected_head=None):
+    name = claim["task_id"]
+    # Serialize publication with df_stage.staging_lock, including standalone
+    # claims in other groups. Never hold the checkout lock during worker execution.
+    source = Path(project["tasks"][0]["workspace"])
+    try:
+        directory, _ = _git_layout(source)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    except (OSError, ValueError) as error:
+        reject_before_reservation(handoff_result, name, f"cannot lock source checkout: {error}")
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            reject_before_reservation(handoff_result, name, "source checkout busy with staging or another claim",
+                                      code="source-checkout-busy")
+        if expected_head is not None:
+            from df_flow import active_checkout_run
+            from dark_factory.registry import RunRegistry
+
+            try:
+                _require_quiet(source)
+                branch = project["tasks"][0]["delivery"]["branch"]
+                if (_git(source, "rev-parse", "HEAD") != expected_head
+                        or _git(source, "branch", "--show-current") != branch):
+                    raise ValueError("worker retry checkout revision or branch changed")
+                if existing := active_checkout_run(RunRegistry(), folder.parent, source):
+                    raise ValueError(f"worker retry checkout held by run {existing}")
+            except (OSError, ValueError, RuntimeError) as error:
+                reject_before_reservation(handoff_result, name, error)
+        try:
+            reserve_run_folder(folder, name)
+        except (OSError, ValueError) as error:
+            sys.exit(f"df-task: cannot create run {folder}: {error}")
+        try:
+            (folder / "handoffs").mkdir()
+            manifest = folder / "project.json"
+            with manifest.open("x", encoding="utf-8") as handle:
+                json.dump(project, handle, indent=2)
+                handle.write("\n")
+            factory(folder, "init", str(manifest))
+            factory(folder, "register", *(["--allow-temp"] if allow_temp else []))
+            df.record(folder, "claim", claim, pass_fds=(fd,))
+        except (OSError, ValueError, SystemExit) as error:
+            sys.exit(f"df-task: setup stopped before launch; run retained at {folder}: {error}")
+    finally:
+        os.close(fd)
+
+    print(f"Claimed {name}; run directory {folder / 'run'}. Handing off to df-launch.", flush=True)
+    try:
+        if detach:
+            with (folder / "launch.log").open("xb") as log:
+                subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
+                                 stdout=log, stderr=subprocess.STDOUT)
+            return 0
+        launcher = subprocess.Popen(command)
+    except OSError as error:
+        reason = f"df-launch could not be executed: {error}"
+        print(f"df-task: {reason}; run retained at {folder}", file=sys.stderr)
+        interrupt_unstarted(folder, claim, reason)
+        return 2
+    try:
+        code = launcher.wait()
+    except KeyboardInterrupt:
+        return 130
+    # A signalled launcher or an interrupted managed wait can leave supervision active.
+    if 0 < code < 128:
+        interrupt_unstarted(folder, claim, f"df-launch exited with code {code} before a worker start was recorded.")
+    return 128 - code if code < 0 else code
+
+
+def main():
+    a = parse_args()
+    try:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", a.name):
+            raise ValueError("NAME must start with a letter or digit and use only letters, digits, "
+                             "dots, underscores or hyphens")
+        if not a.outcome.strip():
+            raise ValueError("--outcome must be nonempty")
+        if not all(os.environ.get(key, "").strip() for key in ("DF_DOCS", "DF_WT")):
+            raise ValueError("set DF_DOCS and DF_WT for this project")
+        docs, wt = df.DOCS.resolve(), df.WT.resolve()
+        folder = docs / f"{date.today()}-{a.name}-factory"
+        reports = wt / "reports"
+        if reports.is_symlink() and not reports.is_dir():
+            raise ValueError(f"{reports} must resolve to a directory")
+        reports = reports.resolve()
+        source, destination = a.cwd.resolve(strict=True), a.destination.resolve(strict=True)
+        brief = a.brief.resolve(strict=True)
+        if not brief.is_file():
+            raise ValueError(f"--brief must be a regular file: {brief}")
+        with brief.open("rb") as handle:
+            if not handle.read(1):
+                raise ValueError(f"--brief is empty: {brief}")
+        launcher = HERE / "df-launch"
+        if not launcher.is_file() or not os.access(launcher, os.X_OK):
+            raise ValueError(f"df-launch is not executable: {launcher}")
+        python = shutil.which(df.PY)
+        if python is None or not (df.FACTORY / "dark_factory" / "__main__.py").is_file():
+            raise ValueError("DF_PYTHON or DF_FACTORY is unavailable")
+
+        model, effort = DEFAULTS[a.runtime]
+        model = model if a.model is None else a.model
+        effort = effort if a.effort is None else a.effort
+        claim = {"type": "claim", "task_id": a.name, "attempt_id": f"{a.name}-attempt-1",
+                 "worker": f"{a.runtime}-{a.name}",
+                 "runtime": a.runtime, "model": model, "reasoning_effort": effort}
+        worker_metadata(claim)
+        if model.startswith("-") or effort.startswith("-"):
+            raise ValueError("--model and --effort must not start with a hyphen")
+        if a.openai_capacity_fallback and a.runtime != "codex":
+            raise ValueError("--openai-capacity-fallback requires --runtime codex")
+        if a.runtime == "claude-api" and (model, effort) != DEFAULTS["claude-api"]:
+            raise ValueError("claude-api workers require claude-sonnet-5-5 at xhigh effort")
+        checks = ["review"] if a.check is None else a.check
+        if any(check != check.strip() or not check.isprintable() for check in checks):
+            raise ValueError("--check must be printable text without surrounding whitespace")
+        delivery, common = git_delivery(source, destination, a.target)
+        if a.expected_head is not None or a.expected_branch is not None:
+            if (not GIT_COMMIT_ID.fullmatch(a.expected_head or "")
+                    or a.expected_branch != delivery["branch"]):
+                raise ValueError("worker retry requires a pinned checkout revision and its original branch")
+        checkouts = (source, destination, Path(delivery["destination"]), common)
+        for path in (folder, reports):
+            if any(path.is_relative_to(checkout) for checkout in checkouts):
+                raise ValueError(f"{path} must be outside the project checkouts and Git directory")
+        writable_directory(docs)
+        writable_directory(reports)
+        check_run_name(docs, a.name)
+        project = {
+            "id": f"{a.group}-{a.name}",
+            "name": f"{a.group} - {a.name}",
+            "revision": "1",
+            "project_group": {"id": a.group, "name": a.group},
+            "outcome": a.outcome,
+            "inputs": {"base_commit": delivery["expected_base"], "brief": str(brief)},
+            "scope": f"Implement the brief in {source}. Delivery requires explicit approval.",
+            "approval_policy": "explicit",
+            "budget": {"paid_calls": int(a.runtime == "claude-api" or a.openai_capacity_fallback)},
+            "tasks": [{"id": a.name, "depends_on": [], "checks": checks, "workspace": str(source),
+                       "artifacts": ["."], "delivery": delivery}],
+            "integrations": {"work_queue": True},
+        }
+        if lane := AGENT_BRANCH.fullmatch(delivery["target_branch"]):
+            project["tasks"][0]["agent_id"] = int(lane[1][6:])
+        validate_project(project)
+        git_local_env = _git(source, "rev-parse", "--local-env-vars").splitlines()
+    except (OSError, ValueError, RuntimeError) as error:
+        reject_before_reservation(None if a.dry_run else a.handoff_result, a.name, error)
+
+    if a.dry_run:
+        print(json.dumps(project, indent=2))
+        return 0
+
+    # A Git hook can export its checkout and index even though the worker has its own cwd.
+    for key in git_local_env:
+        os.environ.pop(key, None)
+    os.environ.update(DF_DOCS=str(docs), DF_WT=str(wt), PYTHONDONTWRITEBYTECODE="1")
+    df.PY = os.environ["DF_PYTHON"] = str(Path(python).absolute())
+    command = [
+        str(launcher), a.name, "--brief", str(brief), "--cwd", str(source),
+        "--runtime", a.runtime, "--model", model, "--effort", effort,
+    ]
+    if a.runtime == "claude-api":
+        command.extend(("--sandbox", "workspace-write", "--role", "worker", "--cap", "5"))
+    if a.openai_capacity_fallback:
+        command.append("--openai-capacity-fallback")
+    if a.foreground:
+        command.append("--foreground")
+    for directory in a.add_dir:
+        command.extend(("--add-dir", directory))
+    return launch_task(folder, project, claim, command, allow_temp=a.allow_temp, detach=a.detach,
+                       handoff_result=a.handoff_result, expected_head=a.expected_head)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

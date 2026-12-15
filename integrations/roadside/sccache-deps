@@ -1,0 +1,60 @@
+#!/usr/bin/python3
+"""Use the queue's sccache for registry and Git dependencies."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def cacheable(args):
+    manifest = os.environ.get("CARGO_MANIFEST_DIR")
+    if not manifest or os.environ.get("CARGO_PRIMARY_PACKAGE"):
+        return False
+    if any(arg.startswith(("-Cincremental=", "incremental=")) for arg in args[1:]):
+        return False
+    try:
+        source = Path(manifest).resolve()
+        home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+        # Cargo can compile workspace members as dependencies without setting
+        # CARGO_PRIMARY_PACKAGE. Only downloaded sources are eligible.
+        return any(source.is_relative_to((home / path).resolve())
+                   for path in ("registry/src", "git/checkouts"))
+    except (OSError, RuntimeError):
+        return False
+
+
+def main(args):
+    binary = os.environ.get("PWQ_SCCACHE_BIN") or os.environ.get("SCCACHE_BIN", "sccache")
+    if cacheable(args):
+        compile_env = dict(os.environ)
+        # Cargo has already passed the output paths and jobserver to rustc.
+        # Older sccache versions hash these Cargo settings as well, which
+        # would give each lane a different cache key for the same dependency.
+        for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_JOBS"):
+            compile_env.pop(key, None)
+        env = dict(compile_env)
+        for key in ("SCCACHE_SERVER_UDS", "SCCACHE_START_SERVER", "SCCACHE_STARTUP_NOTIFY",
+                    "SCCACHE_CLIENT_SIDE"):
+            env.pop(key, None)
+        env["SCCACHE_SERVER_PORT"] = "4226"
+        # Linux sccache binds a Unix notification socket under TMPDIR before
+        # spawning a server. An alias for the same temp directory that exceeds
+        # the socket path limit prevents a client from starting a job-local server.
+        env["TMPDIR"] = (env.get("TMPDIR") or "/tmp") + "/." * 60
+        try:
+            result = subprocess.run([binary, *args], env=env, stderr=subprocess.PIPE,
+                                    close_fds=False)
+        except OSError:
+            pass
+        else:
+            # sccache infrastructure errors use this prefix. Forward compiler
+            # diagnostics and retain the original result for normal failures.
+            cache_error = any(line.startswith(b"sccache: error:") for line in result.stderr.splitlines())
+            if not (result.returncode and cache_error):
+                sys.stderr.buffer.write(result.stderr)
+                return result.returncode if result.returncode >= 0 else 128 - result.returncode
+    os.execvp(args[0], args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

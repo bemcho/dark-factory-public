@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dark Factory Dashboard</title>
+  <meta name="dark-factory-frontend-version" content="__FRONTEND_VERSION__">
+  <meta name="dark-factory-run-prefix" content="__RUN_PREFIX__">
+  <meta name="dark-factory-run-id" content="__RUN_ID__">
+  <link rel="icon" href="/favicon.ico?v=__FRONTEND_VERSION__" sizes="any">
+  <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png?v=__FRONTEND_VERSION__">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png?v=__FRONTEND_VERSION__">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/monitor.css">
+  <link rel="stylesheet" href="/roadside.css">
+  <link rel="stylesheet" href="/catalog.css">
+  <link rel="stylesheet" href="/qa.css">
+  <script src="/frontend.js" defer></script>
+  <script src="/roadside.js" defer></script>
+  <script src="/work.js" defer></script>
+  <script src="/channel.js" defer></script>
+  <script src="/lane-panels.js" defer></script>
+  <script src="/catalog.js" defer></script>
+  <script src="/monitor.js" defer></script>
+  <script src="/ratings.js" defer></script>
+  <link rel="stylesheet" href="/ratings.css">
+  <script src="/merges.js" defer></script>
+  <script src="/qa.js" defer></script>
+  <link rel="stylesheet" href="/verdict.css">
+  <link rel="stylesheet" href="/vendor/highlight.css">
+  <link rel="stylesheet" href="/project-files.css">
+  <script src="/vendor/highlight.min.js" defer></script>
+  <script src="/vendor/julia.min.js" defer></script>
+  <script src="/vendor/dockerfile.min.js" defer></script>
+  <script src="/vendor/powershell.min.js" defer></script>
+  <script src="/vendor/markdown-it.min.js" defer></script>
+  <script src="/file-renderer.js" defer></script>
+  <script src="/verdict.js" defer></script>
+  <script src="/project-files.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand"><img class="mark" src="/favicon-32.png?v=__FRONTEND_VERSION__" alt="" width="32" height="32">Dark Factory Dashboard</div>
+      <div class="toolbar">
+        <span id="connection" role="status" class="connection" aria-description="Connection to the local monitor and current access level. Individual workers have separate heartbeats.">Connecting…</span>
+        <span id="frontend-update" role="status" class="frontend-update" hidden></span>
+        <div class="theme-control">
+          <label for="theme">Theme</label>
+          <select id="theme" aria-description="Use a light or dark dashboard, or follow your system setting."><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>
+        </div>
+        <button type="button" id="refresh" aria-description="Request fresh dashboard data now. Your selected filters stay in place.">Refresh</button>
+      </div>
+    </div>
+  </header>
+  <main class="shell">
+    <nav id="project-tabs" class="project-tabs" aria-label="Projects" hidden></nav>
+    <section class="panel" id="lane-binaries" aria-labelledby="lane-binaries-heading" hidden>
+      <h2 id="lane-binaries-heading" tabindex="0" aria-description="Launch commands for retained builds across lanes. Newest verified marks the most recently built executable that passed verification.">Run latest binary</h2>
+      <div id="lane-binary-list"></div>
+    </section>
+    <section id="flow-assignments" class="panel" aria-label="Agent assignments across projects" hidden></section>
+    <p id="queue-notice" class="task-meta" role="status" hidden></p>
+    <details class="panel collapsible-panel" id="orchestrator-channel">
+      <summary aria-description="Messages between project coordinators. Acknowledgement means a message was received, even if work is still pending."><h2>Orchestrator channel <span id="orchestrator-channel-summary" class="panel-summary">Loading messages…</span></h2></summary>
+      <section id="channel-inbox" aria-label="Lane inbox" hidden>
+        <p class="task-meta" id="channel-inbox-status"></p>
+        <ul id="channel-unread" class="channel-list" role="list" aria-label="Unread lane messages" hidden></ul>
+        <p class="task-meta" id="channel-inbox-command" hidden></p>
+      </section>
+      <p class="task-meta" id="channel-history-label" hidden>Recent project messages</p>
+      <p class="task-meta" id="channel-status" role="status">Loading messages…</p>
+      <ul id="channel-history" class="channel-list" role="list" aria-label="Recent orchestrator messages" hidden></ul>
+    </details>
+    <div id="shared-lane" class="lane-layout">
+    <details id="run-catalog" class="panel run-catalog" open>
+      <summary aria-description="Registered runs for this project or shared integration. Each agent has its own Runs section below when lanes are enabled.">
+        <span class="catalog-heading">Runs</span>
+        <span id="catalog-heartbeats" class="catalog-heartbeats" aria-description="Task heartbeats across this project, including other lanes. These counts describe workers, not queue jobs."></span>
+      </summary>
+      <div class="catalog-filters" role="group" aria-label="Run status">
+        <button type="button" data-run-filter="active" aria-pressed="true">Active</button>
+        <button type="button" data-run-filter="waiting" aria-pressed="false">Waiting</button>
+        <button type="button" data-run-filter="managed" aria-pressed="false">Managed</button>
+        <button type="button" data-run-filter="outside" aria-pressed="false">Outside flow</button>
+        <button type="button" data-run-filter="all" aria-pressed="false">All</button>
+        <button type="button" data-run-filter="history" aria-pressed="false">History</button>
+        <button type="button" data-run-filter="unavailable" aria-pressed="false">Unavailable</button>
+      </div>
+      <p id="catalog-notice" class="task-meta" role="status"></p>
+      <div id="catalog-runs" class="catalog-runs"><p class="empty">Loading registered runs…</p></div>
+    </details>
+    <section class="panel work-panel" aria-labelledby="work-heading" id="work-summary">
+      <h2 id="work-heading" tabindex="0" aria-description="Queue activity, rework and deliveries for this branch. Other lanes report their own queue activity separately.">Work summary</h2>
+      <div id="work-queue" class="work-columns" hidden>
+        <section><h3 tabindex="0" data-work-help="Current build">Current build</h3><div id="work-build" role="status">Checking queue…</div></section>
+        <section>
+          <h3 tabindex="0" data-work-help="Current playtest">Current playtest</h3><div id="work-playtest" role="status">Checking queue…</div>
+          <section class="work-binary" aria-labelledby="work-binary-heading">
+            <h4 id="work-binary-heading" tabindex="0" data-work-help="Run latest binary">Run latest binary</h4>
+            <p id="work-binary-status" class="task-meta" role="status">Checking retained builds…</p>
+            <div id="work-binary-controls" hidden>
+              <textarea id="work-binary-command" aria-label="Shell command" readonly rows="3" spellcheck="false" aria-description="Paste this command into a terminal to start the retained executable."></textarea>
+              <button type="button" id="work-binary-copy" aria-description="Copy the launch command to paste into a terminal. This does not start the app.">Copy command</button>
+              <span id="work-binary-copy-status" class="task-meta" role="status"></span>
+            </div>
+          </section>
+        </section>
+        <section><h3 tabindex="0" data-work-help="Waiting">Waiting</h3><div id="work-waiting" role="status">Checking queue…</div></section>
+      </div>
+      <details id="work-rework-section" open><summary data-work-help="Rework">Rework <span class="count" id="rework-count"></span></summary>
+        <div id="work-rework">Loading feedback…</div>
+      </details>
+      <details id="work-history"><summary data-work-help="Completed work">Completed work <span class="count" id="completed-count"></span></summary>
+        <label>Find a completed task <input type="search" id="history-search" autocomplete="off" aria-description="Search delivered tasks by name, worker, revision or check."></label>
+        <div id="history-rows"></div>
+      </details>
+      <details id="work-commits"><summary data-work-help="Git history">Git history</summary>
+        <label>Repository and branch <select id="history-repo" aria-description="Choose the repository and branch for the commit list."></select></label>
+        <div id="commit-rows" aria-live="polite"></div>
+        <button type="button" id="history-first" hidden aria-description="Return to the latest commits on this branch.">Newest commits</button>
+        <button type="button" id="history-more" hidden aria-description="Show the next page of older commits.">Older commits</button>
+      </details>
+      <p class="task-meta" id="work-coverage" role="status"></p>
+    </section>
+    </div>
+    <details id="ratings-panel" class="panel collapsible-panel">
+      <summary aria-description="Compare worker and reviewer performance across this project. Select a row to inspect the evidence behind the score."><h2 id="ratings-heading">Worker ratings <span id="ratings-panel-summary" class="panel-summary">Loading ratings…</span></h2></summary>
+      <p class="task-meta">Project history · weighted worker acceptance and observed reviewer reliability. At least 3 samples required.</p>
+      <div class="ratings-controls">
+        <label for="ratings-kind">Task kind</label>
+        <select id="ratings-kind" aria-description="Compare scores for one type of task or for all work."><option value="">Overall</option></select>
+        <button type="button" id="ratings-sort" aria-description="Reverse the order of the ratings table.">Rating ↓</button>
+      </div>
+      <p id="ratings-coverage" class="task-meta" role="status">Loading ratings…</p>
+      <div class="ratings-scroll">
+        <table class="ratings-table">
+          <thead><tr><th scope="col" aria-description="The runtime, model, effort and role recorded for each participant.">Entity / role</th><th scope="col" aria-description="Performance across all task types in this project.">Overall</th>
+            <th scope="col" id="ratings-kind-heading" hidden aria-description="Performance for the selected type of task.">Kind rating</th>
+            <th scope="col" aria-description="How often a candidate passed at the first review.">First review</th><th scope="col" aria-description="Average number of fix rounds recorded for the work.">Mean fixes</th><th scope="col" aria-description="Worker launches that ended in failure.">Failed launches</th></tr></thead>
+          <tbody id="ratings-rows"></tbody>
+        </table>
+      </div>
+    </details>
+    <p class="notice" id="notice" role="alert" hidden></p>
+    <details class="panel collapsible-panel" id="selected-run">
+      <summary aria-description="Progress and most recent event for the run opened from a run card. Changing the filter alone keeps this selection."><h2>Selected run <span id="selected-run-summary" class="panel-summary">Loading run…</span></h2></summary>
+      <div class="heading">
+        <div>
+          <p class="project-id" id="project-id">Local run monitor</p>
+          <h1 id="project-name">Loading run…</h1>
+          <p id="outcome" class="outcome"></p>
+        </div>
+        <div class="summary">
+          <div class="summary-value"><strong id="progress-count">—</strong> delivered</div>
+          <progress id="progress" value="0" max="1" aria-label="Tasks delivered"></progress>
+          <p id="last-event">Waiting for journal</p>
+        </div>
+      </div>
+    </details>
+    <details id="task-board" class="panel collapsible-panel">
+      <summary aria-description="Tasks in the selected run, grouped by their recorded status. Choose a task to inspect its evidence."><h2 id="board-heading">Task board <span id="task-board-summary" class="panel-summary">Loading tasks…</span></h2></summary>
+      <div id="board" class="board"></div>
+    </details>
+    <details id="operator-verdict" class="panel verdict-panel collapsible-panel" hidden>
+      <summary aria-description="Inspect the selected implementation and record feedback on this version. A verdict is separate from delivery approval."><h2 id="verdict-heading">Implementation preview <span id="operator-verdict-summary" class="panel-summary"></span></h2></summary>
+      <p id="verdict-target" class="task-meta"></p>
+      <div id="preview-options" hidden>
+        <label for="preview-select">Preview</label>
+        <select id="preview-select" aria-description="Choose which artifact to inspect for this version."></select>
+      </div>
+      <div id="preview-output" class="preview-output"></div>
+      <p id="preview-hint" class="task-meta"></p>
+      <p id="verdict-previous" hidden></p>
+      <div id="verdict-actions" hidden>
+        <label for="verdict-notes">Your verdict on this implementation (optional note)</label>
+        <textarea id="verdict-notes" rows="2" maxlength="2000" placeholder="Any observations or changes needed" aria-description="Add observations to include when you submit your verdict."></textarea>
+        <div class="verdict-buttons">
+          <button type="button" id="verdict-ok" class="verdict-ok" aria-description="Record a positive verdict on the displayed implementation.">✓ OK</button>
+          <button type="button" id="verdict-rework" class="verdict-rework" aria-description="Record that the displayed implementation needs changes.">↺ Needs rework</button>
+        </div>
+      </div>
+      <p id="verdict-message" role="status" aria-live="polite"></p>
+    </details>
+    <details id="project-files" class="panel collapsible-panel project-files">
+      <summary aria-description="Read files from the selected task’s committed snapshot. Local uncommitted edits are excluded."><h2>Browse project files <span id="project-files-summary" class="panel-summary">Select a task</span></h2></summary>
+      <p id="file-status" class="task-meta" role="status">Select a task to browse its committed snapshot.</p>
+      <div class="file-browser-tools">
+        <label>Find a file <input type="search" id="file-search" autocomplete="off" placeholder="Filter by filename or path" aria-description="Narrow the list of tracked files by name or path."></label>
+        <label>Tracked files <select id="file-choice" aria-describedby="file-count" aria-description="Read a file from this committed snapshot."></select></label>
+      </div>
+      <p id="file-count" class="task-meta"></p>
+      <div class="file-reader-toolbar">
+        <h3 id="file-path"></h3>
+        <select id="file-view" aria-label="File view" hidden aria-description="Switch between the rendered preview and the original source text.">
+          <option value="rendered">Preview</option><option value="source">Source</option>
+        </select>
+      </div>
+      <div id="file-output" tabindex="0" aria-label="Project file contents"></div>
+    </details>
+    <details id="merge-panel" class="panel collapsible-panel">
+      <summary aria-description="Recorded deliveries checked against local Git history. Merges to other branches and unconfirmed deliveries appear separately."><h2 id="merges-heading">Merged into main <span id="merge-panel-summary" class="panel-summary">Checking Git history…</span></h2></summary>
+      <p id="merge-notice" class="notice" role="status" hidden></p>
+      <div id="merge-history"><p class="empty">Checking local Git history…</p></div>
+    </details>
+    <details id="human-qa" class="panel collapsible-panel">
+      <summary aria-description="Claim a manual check, inspect the specified version and report the outcome. Some checks require an access key."><h2 id="qa-heading">Human QA <span id="human-qa-summary" class="panel-summary">Waiting for checks…</span></h2></summary>
+      <p class="qa-panel-description">Claim an offered check, inspect its exact candidate or delivered version, and record what you observe.</p>
+      <div id="qa-key-form" hidden>
+        <label>Private QA access key<input id="qa-key" type="password" autocomplete="off" aria-description="Enter the access key for protected manual checks."></label>
+        <button id="qa-enable" type="button" class="qa-btn" aria-description="Authorize manual QA actions for this dashboard.">Enable QA actions</button>
+      </div>
+      <p id="qa-message" role="status" aria-live="polite"></p>
+      <button id="qa-discard" type="button" class="qa-btn" hidden aria-description="Remove unsent QA text so the page can reload.">Discard unsent QA text</button>
+      <div id="qa-checks" class="qa-grid"><p class="empty">Waiting for task checks…</p></div>
+    </details>
+    <details class="panel collapsible-panel" id="roadside-jobs" hidden>
+      <summary aria-description="Build and playtest requests for this run, including queue status, revisions, logs and recorded footage when available."><h2 id="roadside-heading">Priority work queue: builds &amp; playtests <span id="roadside-jobs-summary" class="panel-summary"></span></h2></summary>
+      <div id="roadside-job-list"></div>
+    </details>
+    <details class="panel collapsible-panel" id="flow-jobs" hidden>
+      <summary aria-description="Controller job history across projects, including completed attempts, dependencies and wait reasons. Assignments shows unfinished work only."><h2 id="flow-heading">Flows <span id="flow-jobs-summary" class="panel-summary"></span></h2></summary>
+      <div id="flow-job-list"></div>
+    </details>
+    <div class="inspection">
+      <details id="task-detail" class="panel collapsible-panel">
+        <summary aria-description="Inspect the selected task’s workers, dependencies, checks, review decisions, attempts and delivery evidence."><h2 id="detail-heading">Task details <span id="task-detail-summary" class="panel-summary">Choose a task</span></h2></summary>
+        <div id="detail"><p class="empty">Choose a task to inspect its evidence.</p></div>
+      </details>
+      <details id="run-activity" class="panel collapsible-panel">
+        <summary aria-description="Journal events for the selected run. Each entry records what changed and when."><h2 id="activity-heading">Run activity <span id="run-activity-summary" class="panel-summary">Waiting for journal…</span></h2></summary>
+        <ol id="activity" class="activity"></ol>
+      </details>
+    </div>
+    <details id="project-scope" class="panel collapsible-panel">
+      <summary aria-description="Goals, constraints and inputs recorded for the selected run."><h2>Project scope and inputs <span id="project-scope-summary" class="panel-summary">Loading project…</span></h2></summary>
+      <div id="project-details"></div>
+    </details>
+    <noscript><p class="notice">JavaScript is required to refresh the task board.</p></noscript>
+    <footer>Local journal monitor</footer>
+  </main>
+  <dialog id="leave-run-dialog" class="panel" aria-labelledby="leave-run-heading" aria-describedby="leave-run-warning">
+    <h2 id="leave-run-heading">Leave this run?</h2>
+    <p id="leave-run-warning">Unsaved review text will be lost.</p>
+    <form method="dialog" class="dialog-actions">
+      <button value="stay" autofocus>Stay</button>
+      <button value="leave">Leave run</button>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,9 @@
+[Unit]
+Description=Dark Factory cleanup of delivered worktrees in %f
+ConditionPathIsDirectory=%f/.git
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env "%Y/df-retire" --repo "%f" --apply
+Nice=15
+IOSchedulingClass=idle

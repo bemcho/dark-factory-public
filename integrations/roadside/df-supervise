@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Watch one Dark Factory lane with an explicitly bound supervisor."""
+import argparse
+import os
+from pathlib import Path
+from uuid import UUID
+
+
+KIT = Path(__file__).resolve().parent
+
+
+def validate_codex(thread):
+    try:
+        canonical = str(UUID(thread))
+    except ValueError:
+        canonical = None
+    if canonical != thread.lower():
+        raise ValueError("--codex-thread requires a hyphenated UUID")
+
+    home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    socket = home / "app-server-control/app-server-control.sock"
+    if not socket.is_socket() or not os.access(socket, os.W_OK):
+        raise ValueError(f"Codex control socket unavailable at {socket}. Check CODEX_HOME and the local Codex daemon.")
+
+    try:
+        from websockets import __version__
+        from websockets.sync.client import unix_connect
+
+        supported = int(__version__.split(".", 1)[0]) >= 15 and callable(unix_connect)
+    except (ImportError, ValueError):
+        supported = False
+    if not supported:
+        raise ValueError("--codex-thread requires websockets 15 or newer with Unix socket support for python3")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("manifest", metavar="MANIFEST", help="flow manifest for this lane")
+    binding = parser.add_mutually_exclusive_group(required=True)
+    binding.add_argument("--codex-thread", metavar="ID", help="bind the bundled hook to this local Codex thread")
+    binding.add_argument("--hook", metavar="ABSOLUTE_EXECUTABLE", help="bind a trusted JSON notification handler")
+    parser.add_argument("--escalations-only", action="store_true", help="send escalations and suppress refill delivery")
+    parser.add_argument("--require-relay", action="store_true", help="require an existing channel listener at startup")
+    args = parser.parse_args(argv)
+
+    env = os.environ.copy()
+    hook = args.hook if args.hook is not None else str(KIT / "df-refill-codex")
+    path = Path(hook)
+    if not path.is_absolute():
+        parser.error("--hook requires an absolute executable path")
+
+    try:
+        if not path.is_file() or not os.access(hook, os.X_OK):
+            raise ValueError(f"supervisor hook is not an executable file: {hook}")
+        env.pop("DF_SUPERVISOR_THREAD", None)
+        if args.codex_thread is not None:
+            validate_codex(args.codex_thread)
+            env["DF_SUPERVISOR_THREAD"] = args.codex_thread
+        env["DF_ESCALATION_HOOK"] = hook
+        if args.escalations_only:
+            env.pop("DF_REFILL_HOOK", None)
+        else:
+            env["DF_REFILL_HOOK"] = hook
+
+        flow = str(KIT / "df-flow")
+        manifest = args.manifest
+        if manifest.startswith("-"):
+            manifest = os.path.abspath(manifest)
+        command = [flow, manifest, "--watch"]
+        if args.require_relay:
+            command.append("--require-relay")
+        os.execve(flow, command, env)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

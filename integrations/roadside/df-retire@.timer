@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for Dark Factory worktrees merged into main in %f
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

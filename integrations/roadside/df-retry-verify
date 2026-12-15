@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Rearm one failed integration verification phase while its controller is stopped."""
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+
+import df_flow as flow  # noqa: E402
+from df_recovery import blocked_owner, failed_stage_receipt, validate_batch  # noqa: E402
+from df_stage import canonical_pwq, staging_lock  # noqa: E402
+from dark_factory.promotion import _git, _require_quiet  # noqa: E402
+from dark_factory.state import require  # noqa: E402
+
+
+def rearm(manifest_path, name, ident, reason):
+    require(re.fullmatch(r"[a-f0-9]{32}", ident), "invalid pwq receipt ID")
+    require(reason.strip(), "retry reason must be nonempty")
+    group = flow.read_manifest(manifest_path)["group"]
+    registry = flow.RunRegistry()
+    with flow.controller_lock(registry, group):
+        manifest = flow.read_manifest(manifest_path)
+        require(manifest["group"] == group, "manifest group changed while acquiring the controller lock")
+        path = registry.root / "flows" / group / "state.json"
+        require(path.is_file() and not path.is_symlink(), "existing flow state is required")
+        state = flow.load_state(path, group)
+        batch = state.get("stage_batch")
+        require((manifest["integration_batch_size"] > 1) == (batch is not None),
+                "retry requires matching batch configuration inside or outside a batch")
+        record = blocked_owner(manifest, state, name, ident)
+        canonical_pwq(manifest)
+        receipt = failed_stage_receipt(manifest, state, name, ident)
+        index = record["phase_index"]
+        kind = state["stage_phases"][index]
+        checkout = Path(manifest["integration"])
+        revision = record["revision"]
+        with flow.flow_state_lock(path.parent.parent), staging_lock(checkout, blocking=False):
+            scheduler = flow.Flow(path, state, registry, flow.recovery_docs(state) if batch else flow.df.DOCS.resolve())
+            other = scheduler.other_checkout_owner(manifest, path.parent.parent)
+            require(not other, f"integration checkout held by flow {other}")
+            if batch:
+                active, pending, _, _ = flow.admission(registry, scheduler.docs, state)
+                require(not (active or pending), "flow has an active launch or pending writer")
+            branch = flow.integration_branch(manifest)
+            flow.validate_reload(manifest, branch, state)
+            _require_quiet(checkout)
+            require(_git(checkout, "rev-parse", "HEAD") == revision,
+                    "integration checkout moved from the failed revision")
+
+            history = record.get("verify_retries", [])
+            require(isinstance(history, list) and all(isinstance(item, dict) for item in history),
+                    "invalid verification retry history")
+            now = int(time.time())
+            retry = dict(receipt=receipt, blocked_reason=record["reason"], reason=reason, phase_index=index, time=now)
+            if batch:
+                validate_batch(manifest, state, batch, checkout, name, ident)
+                retry["check"] = batch["checks"].pop()
+                for member in batch["members"][1:]:
+                    state["jobs"][member].update(phase="verify", reason="", updated=now)
+            record.update(phase="verify", reason="", job_id="", verify_retries=[*history, retry], updated=now)
+            require(flow.read_manifest(manifest_path) == manifest, "manifest changed during retry validation")
+            require(_git(checkout, "rev-parse", "HEAD") == revision,
+                    "integration checkout moved from the failed revision")
+            flow.save_state(path, state)
+    return kind
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--job", required=True, help="blocked integration stage owner")
+    parser.add_argument("--receipt", required=True, help="failed pwq job ID")
+    parser.add_argument("--reason", required=True, help="operator reason recorded in the retry history")
+    args = parser.parse_args(argv)
+    try:
+        kind = rearm(args.manifest, args.job, args.receipt, args.reason)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"df-retry-verify: {error}", file=sys.stderr)
+        return 1
+    print(f"Rearmed {kind} for {args.job} after failed receipt {args.receipt}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

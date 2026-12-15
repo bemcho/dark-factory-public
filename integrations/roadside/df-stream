@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Start one Roadside-Picnic task as a Dark Factory run, ready for a worker.
+
+Creates the task worktree and branch from the game's current local main, writes the
+run folder (project.json, handoffs/01-claim.json, handoffs/02-workspace-ready.json)
+under the superpowers docs, inits the run, records the claim and workspace preparation,
+and prints what to hand the worker. It starts no worker: spawn it yourself with the
+brief it names. Run it with a clean main checkout. One delivery unit per run.
+
+    df-stream NAME --outcome TEXT --checks a,b,c --artifacts f1,f2 --scope TEXT
+              [--brief PATH] [--title TEXT] [--worker HANDLE] [--model ID] [--reasoning-effort LEVEL] [--agent-id N]
+
+NAME is the branch, the worktree directory under the worktrees folder (DF_WT), the task id
+and the run folder suffix. The attempt id is NAME-attempt-1, the default worker label
+worker-NAME. See the dark-factory and bevy-game-dev skills for the close-out
+(candidate, independent review, approve, merge, deliver, rebase when main moves).
+"""
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import df_common as df  # noqa: E402
+
+GAME, WT, DOCS, FACTORY, PY = df.GAME, df.WT, df.DOCS, df.FACTORY, df.PY
+
+
+def run(*cmd, cwd=None, env=None):
+    done = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True)
+    if done.returncode:
+        sys.exit(f"{' '.join(cmd)}\n{done.stdout}{done.stderr}")
+    return done.stdout.strip()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("name")
+    ap.add_argument("--outcome", required=True)
+    ap.add_argument("--checks", required=True, help="comma-separated check ids")
+    ap.add_argument("--artifacts", required=True, help="comma-separated paths")
+    ap.add_argument("--scope", required=True)
+    ap.add_argument("--brief", help="brief path (default DF_WT/briefs/NAME.md)")
+    ap.add_argument("--title", help="run name (default: NAME)")
+    ap.add_argument("--worker", help="worker handle (default: worker-NAME)")
+    ap.add_argument("--model", help="verified runtime model ID")
+    ap.add_argument("--reasoning-effort", help="verified worker reasoning effort")
+    ap.add_argument("--agent-id", type=int, help="assigned numbered agent lane")
+    ap.add_argument("--kind", action="append", default=[], help="task kind tag (repeatable)")
+    a = ap.parse_args()
+    if any(not tag or tag != tag.strip() or not tag.isprintable() or len(tag) > 64 for tag in a.kind):
+        ap.error("invalid task kind")
+    if a.agent_id is not None and a.agent_id < 1:
+        ap.error("--agent-id must be positive")
+    for value, limit in ((a.model, 128), (a.reasoning_effort, 64)):
+        if value is not None and (not value or not value.isprintable()
+                                  or value != value.strip() or len(value) > limit):
+            ap.error("invalid model or reasoning effort")
+    if a.worker is not None and not a.worker.strip():
+        ap.error("--worker must name a worker")
+
+    if run("git", "status", "--porcelain", cwd=GAME):
+        sys.exit("the main checkout is not clean")
+    if run("git", "branch", "--show-current", cwd=GAME) != "main":
+        sys.exit("the main checkout is not on main")
+    base = run("git", "rev-parse", "HEAD", cwd=GAME)
+    worktree = WT / a.name
+    brief = a.brief or str(WT / "briefs" / f"{a.name}.md")
+    folder = DOCS / f"{datetime.date.today()}-{a.name}-factory"
+    if folder.exists() or worktree.exists():
+        sys.exit(f"{folder} or {worktree} already exists")
+
+    env = dict(os.environ, GIT_LFS_SKIP_SMUDGE="1")
+    run("git", "-C", str(GAME), "worktree", "add", "-b", a.name, str(worktree), base, env=env)
+    attempt = f"{a.name}-attempt-1"
+    project = {
+        "id": f"roadside-{a.name}",
+        "name": f"Roadside Picnic - {a.title or a.name}",
+        "revision": "1",
+        "outcome": a.outcome,
+        "inputs": {
+            "base_commit": base,
+            "queue": str(GAME / "todo-new.md"),
+            "brief": brief,
+            "shared_rules": str(WT / "briefs" / "worker-rules.md"),
+        },
+        "scope": a.scope + " One delivery unit, dedicated linked worktree, pwq for tests and "
+                 "gate, scratch saves only, local merge into main only; the user pushes.",
+        "approval_policy": "explicit",
+        "budget": {"paid_calls": 0},
+        "tasks": [{
+            "id": a.name,
+            "depends_on": [],
+            "checks": a.checks.split(","),
+            "workspace": str(worktree),
+            "artifacts": a.artifacts.split(","),
+            "delivery": {
+                "adapter": "git",
+                "source": str(worktree),
+                "destination": str(GAME),
+                "expected_base": base,
+                "branch": a.name,
+                "target_branch": "main",
+            },
+        }],
+        "integrations": {"work_queue": True},
+    }
+    if a.kind:
+        project["tasks"][0]["kinds"] = list(dict.fromkeys(a.kind))
+    if a.agent_id is not None:
+        project["tasks"][0]["agent_id"] = a.agent_id
+    claim = {"type": "claim", "task_id": a.name, "attempt_id": attempt,
+             "worker": a.worker or f"worker-{a.name}"}
+    if a.model is not None:
+        claim["model"] = a.model
+    if a.reasoning_effort is not None:
+        claim["reasoning_effort"] = a.reasoning_effort
+    (folder / "handoffs").mkdir(parents=True)
+    files = {
+        folder / "project.json": project,
+        folder / "handoffs" / "01-claim.json": claim,
+        folder / "handoffs" / "02-workspace-ready.json": {
+            "type": "progress", "task_id": a.name, "attempt_id": attempt,
+            "message": f"Worktree {worktree} created from main {base[:7]}. Brief: {brief}."},
+    }
+    for path, body in files.items():
+        path.write_text(json.dumps(body, indent=2) + "\n")
+    df = [PY, "-m", "dark_factory", "--run-dir", str(folder / "run")]
+    run(*df, "init", str(folder / "project.json"), cwd=FACTORY)
+    for name in ("01-claim.json", "02-workspace-ready.json"):
+        run(*df, "record", str(folder / "handoffs" / name), cwd=FACTORY)
+    print(json.dumps({"task": a.name, "attempt": attempt, "base": base, "worktree": str(worktree),
+                      "run_folder": str(folder), "run_dir": str(folder / "run"),
+                      "brief": brief}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1534 @@
+#!/usr/bin/env python3
+"""Priority work queue: committed project checks, tests, builds and verification on local lanes, most changes first.
+"""
+import argparse
+from contextlib import ExitStack, contextmanager, nullcontext
+from itertools import islice
+import fcntl
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import quote_from_bytes
+import uuid
+
+
+TERMINAL = {"passed", "failed", "interrupted"}
+# What `prune --keep-logs` leaves in a job folder: logs and records (job.json included).
+LOG_ENDINGS = (".log", ".jsonl", ".json", ".txt", ".csv")
+SCRIPT = Path(__file__).resolve()
+# Resolve the script first: older entrypoints are symlinks.
+sys.path.insert(0, str(SCRIPT.parent))
+# Load the ledger from this installation, including in an isolated worker.
+sys.path.insert(1, str(SCRIPT.parent.parent))
+from dark_factory.work_queue import durable_json, sync_directory
+import artifact_retention
+import build_admission
+import completion
+import isolated_walks
+import lane_support
+from lane_support import CPU_LIMIT_ENV, keep_lane_for_children, lane_fds, output, save
+from queue_lanes import CHECKS_ONLY_MARKER, current_home, lane_homes, rank
+
+ROOT = current_home()
+
+# Rank prefers change count initially and eventually advances jobs by submission time.
+# Fewer than CONSOLIDATE_BELOW changes is a candidate for
+# consolidation: merge the READY branches on one integration branch and run it once.
+CONSOLIDATE_BELOW = int(os.environ.get("ROADSIDE_QUEUE_CONSOLIDATE_BELOW", "5"))
+FAILURE = re.compile(r"error(\[E\d+\])?:|FAILED|panicked|\bERROR\b")
+ADMIN = {"status", "wait", "watch", "cancel", "log", "_run", "_finish", "list", "queue", "prune",
+         "recover-completion"}
+GROUP_ENV = "DF_RESOURCE_GROUP"
+STATE_HOME_ENV = "XDG_STATE_HOME"
+
+
+def state_home():
+    # Match the budget ledger's XDG lookup, including empty and relative values.
+    path = Path(os.environ.get(STATE_HOME_ENV) or ".")
+    return str(path if path.is_absolute() else Path.home() / ".local/state")
+
+
+def git_ok(*args, cwd):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True).returncode == 0
+
+
+def checkout_branch(repo, revision):
+    """Return the attached branch only if it points to the pinned revision."""
+    refs = subprocess.run(["git", "for-each-ref", f"--points-at={revision}",
+                           "--format=%(HEAD) %(refname:lstrip=2)", "refs/heads"],
+                          cwd=repo, capture_output=True)
+    if refs.returncode:
+        return None
+    return next((os.fsdecode(line[2:]) for line in refs.stdout.splitlines()
+                 if line.startswith(b"* ")), None)
+
+
+def last_passed_gate(repo, revision, home):
+    """The newest passed gate whose revision is an ancestor of `revision`, or None."""
+    common = output("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=repo)
+    gates = []
+    for record in home.glob("*/job.json"):
+        try:
+            data = json.loads(record.read_text())
+        except (OSError, ValueError):
+            continue
+        if data.get("kind") == "gate" and data.get("state") == "passed" and data.get("common") == common:
+            gates.append(data)
+    for data in sorted(gates, key=lambda d: d.get("ended", 0), reverse=True):
+        if git_ok("merge-base", "--is-ancestor", data["revision"], revision, cwd=repo):
+            return data["revision"]
+    return None
+
+
+def count_changes(repo, revision, home=ROOT):
+    """How many changes a build carries: the task branches merged into it plus one for direct commits.
+
+    Counted along the first-parent chain beyond main; a merge of main into a branch is not a change.
+    A build of main itself counts from the last passed gate (1 when there is none)."""
+    main = next((ref for ref in ("refs/heads/main", "refs/heads/master")
+                 if git_ok("rev-parse", "--verify", "-q", ref, cwd=repo)), None)
+    if main is None:
+        return 1
+    base = output("git", "merge-base", main, revision, cwd=repo)
+    on_main = base == revision
+    if on_main:
+        base = last_passed_gate(repo, revision, home)
+        if base is None:
+            return 1
+    direct, merged = False, 0
+    for row in output("git", "rev-list", "--first-parent", "--parents", f"{base}..{revision}",
+                      cwd=repo).splitlines():
+        _, *parents = row.split()
+        if len(parents) < 2:
+            direct = True
+        merged += sum(1 for parent in parents[1:]
+                      if on_main or not git_ok("merge-base", "--is-ancestor", parent, main, cwd=repo))
+    return max(1, merged + direct)
+
+
+def waiting_jobs(home=None):
+    """(rank, record, job directory) of every job still queued, best first. Reads job.json only."""
+    now = time.time()
+    jobs = []
+    for path in (home or ROOT).glob("*/job.json"):
+        data = build_admission.read_job(path)
+        if (data and data.get("state") == "queued" and isinstance(data.get("id"), str)
+                and type(data.get("submitted")) in (int, float)):
+            jobs.append((rank(data, now), data, path.parent))
+    return sorted(jobs, key=lambda job: job[0], reverse=True)
+
+
+def consolidation_note(kind, changes, single):
+    """The warning for a job too small to run alone, else None."""
+    if kind == "check" or single or changes >= CONSOLIDATE_BELOW:
+        return None
+    return (f"pwq: this {kind} carries {changes} change(s); fewer than {CONSOLIDATE_BELOW} are a candidate for "
+            "consolidation. Merge the READY branches on one integration branch and run one gate and bulk "
+            "verification, or pass --single REASON when it must run alone.")
+
+
+@contextmanager
+def submission_lock(home):
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (home / "submit.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def lane_candidates(home):
+    for path in home.glob("*/job.json"):
+        data = build_admission.read_job(path)
+        if data is None:
+            raise ValueError(f"cannot read queue record {path}")
+        if data.get("state") == "running":
+            if data.get("isolated_walks") is True and data.get("playtest_active") is True:
+                continue
+            if data.get("execution_home", str(home)) != str(home):
+                continue
+        if data.get("state") not in TERMINAL:
+            yield data, path.parent
+
+
+def lane_idle(home):
+    if any(build_admission.locked(home / lock) for lock in ("lane.lock", "submit.lock")):
+        return False
+    try:
+        return all(status(path, observed)["state"] in TERMINAL
+                   for _, path, observed in scan_units(lane_candidates(home)))
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+        return False
+
+
+def repo_key(common):
+    return hashlib.sha256(os.fsencode(common)).hexdigest()[:16]
+
+
+def private_build_paths(home, common):
+    key = repo_key(common)
+    return not any(path.is_symlink() for path in (
+        home, home / "lane.lock", home / "submit.lock",
+        home / "snapshots", home / "snapshots" / key, home / "snapshots" / key / "target",
+        home / "cache", home / "cache" / key,
+    ))
+
+
+def build_cache_state(home, common, *, record=False):
+    if private_build_paths(home, common):
+        key = repo_key(common)
+        return build_admission.cache_state(home / "cache" / key,
+                                           home / "snapshots" / key / "target", record=record)
+    return None
+
+
+def build_estimate(data, home, now):
+    cache = build_cache_state(home, data["common"])
+    return build_admission.estimate(data, home, cache, now)
+
+
+def resource_snapshot(data, home):
+    """Read host holds and gather disk floors and holds on the write filesystems."""
+    try:
+        from dark_factory.budgets import foreign_reservations
+    except ImportError as err:
+        raise ValueError(f"cannot load the resource reservation ledger: {err}") from err
+    paths = [(home, 0)]
+    if data.get("driver") == "commands":
+        key = repo_key(data["common"])
+        paths[:0] = [(home / "cache" / key, max(0, lane_support.MIN_DISK_GB)),
+                     (home / "snapshots" / key / "target", 0)]
+    elif "target" in data:
+        paths.insert(0, (Path(data["target"]), 0))
+    devices, disk_checks = set(), []
+    holds = None
+    for disk, floor in paths:
+        path = next((path for path in (disk, *disk.parents) if path.is_dir()), None)
+        if path is None:
+            raise ValueError(f"cannot locate filesystem for {disk}")
+        device = path.stat().st_dev
+        if device in devices:
+            continue
+        devices.add(device)
+        current = foreign_reservations(data.get("resource_group"), path)
+        if holds is None:
+            holds = current
+        reserved = current.get("disk_gb", 0)
+        if floor or reserved:
+            disk_checks.append((path, floor, reserved))
+    return holds, disk_checks
+
+
+def cpu_headroom(holds):
+    return math.floor((os.cpu_count() or 1) - holds["cpu"]) if holds.get("cpu") else None
+
+
+def resource_wait(data, driver, holds, disk_checks, cpu):
+    if cpu is not None and cpu < 1:
+        return f"waiting for CPU ({holds['cpu']:g} cores reserved by other groups)", None, None
+    ram = holds.get("ram_gb", 0)
+    memory = getattr(driver, "admission_memory", driver.memory) if ram else driver.memory
+    floor = memory(data) if lane_support.MIN_MEM_GB > 0 else 0
+    if floor > 0 or ram:
+        free = lane_support.mem_available_gb()
+        if free < floor + ram or (ram and free <= ram):
+            reserved = f"{ram:g} GiB reserved by other groups, " if ram else ""
+            return (f"waiting for RAM ({free:.1f} GiB RAM free, {reserved}{floor:g} GiB job floor)",
+                    "ram", lane_support.MEM_WAIT_S)
+    for disk, floor, reserved in disk_checks:
+        free = shutil.disk_usage(disk).free / build_admission.GIB
+        if free < floor + reserved or (reserved and free <= reserved):
+            held = f"{reserved:g} GiB reserved by other groups, " if reserved else ""
+            return (f"waiting for disk ({free:.1f} GiB disk free at {disk}, {held}{floor:g} GiB job floor)",
+                    "disk", lane_support.DISK_WAIT_S)
+    return None, None, None
+
+
+def allows_spillover(home, kind=None):
+    try:
+        directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # Any entry reserves the lane. In particular, never follow a marker symlink.
+            marker = os.stat(CHECKS_ONLY_MARKER, dir_fd=directory, follow_symlinks=False)
+            return kind == "check" and stat.S_ISREG(marker.st_mode)
+        except FileNotFoundError:
+            return True
+        finally:
+            os.close(directory)
+    except OSError:
+        pass
+    return False
+
+
+def choose_home(home, data, admission, host, *, queued=False):
+    """Check spare homes under both decision locks."""
+    lanes = lane_homes(home)
+    spare = [(name, other) for name, other in lanes.items() if other != home and other.is_dir()
+             and allows_spillover(other, data["kind"])
+             and any((other / lock).is_file() for lock in ("lane.lock", "submit.lock"))
+             and private_build_paths(other, data["common"])
+             and (not home.exists() or not other.samefile(home))]
+    if not spare:
+        return home, None
+    active = admission.active(tuple(lanes.values()), host=host)
+    if len(active) >= build_admission.BUILD_SLOTS:
+        return home, f"parallel build limit reached ({build_admission.BUILD_SLOTS})"
+    now = time.time()
+    measure = not queued and lane_idle(home)
+    if measure and (active or data["kind"] not in ("build", "test", "gate")):
+        return home, None
+    primary_cache = build_cache_state(home, data["common"]) if measure else None
+    _, driver = load_driver(data["driver"])
+    blockers = []
+    for name, other in spare:
+        if not lane_idle(other):
+            continue
+        holds, disk_checks = resource_snapshot(data, other)
+        cpu = cpu_headroom(holds)
+        if wait := resource_wait(data, driver, holds, disk_checks, cpu)[0]:
+            blockers.append(f"lane {name}: {wait.split(' (')[0]}")
+            continue
+        jobs = build_admission.build_jobs()
+        candidate = dict(data, build_jobs=min(jobs, cpu) if cpu is not None else jobs)
+        cache = build_cache_state(other, data["common"])
+        if measure:
+            if not build_admission.needs_measurement(candidate, other, cache, now):
+                continue
+            source, _ = build_admission.measured_estimate(candidate, home, primary_cache, now)
+            if source is None:
+                continue
+            data.update(serial_measurement=cache, serial_admission=True)
+            return other, None
+        peak, missing = build_admission.estimate_with_reason(candidate, other, cache, now)
+        blocker = missing or build_admission.overlap_blocker(peak, active, now, holds.get("ram_gb", 0))
+        if blocker is None:
+            return other, None
+        blockers.append(f"lane {name}: {blocker}")
+    return home, ", ".join(blockers) or None
+
+
+@contextmanager
+def route_submission(home, data, automatic):
+    admission = build_admission.Admission(home)
+    with admission.lock() as decision_fd:
+        if not admission.available():
+            data["serial_admission"] = True
+        elif automatic:
+            host = build_admission.HostAdmission()
+            with host.lock():
+                home, _ = choose_home(home, data, admission, host)
+        with submission_lock(home):
+            yield home, decision_fd
+
+
+def keyed_submission(home, key, fingerprint):
+    """Reserve one job identity under the queue root, across routed lanes."""
+    directory = ROOT / ".submission-keys"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.is_symlink():
+        raise ValueError(f"submission keys directory cannot be a symlink: {directory}")
+    marker = directory / f"{key}.json"
+    try:
+        reservation = json.loads(marker.read_text())
+    except FileNotFoundError:
+        sync_directory(ROOT)
+        sync_directory(ROOT.parent)
+        reservation = {"fingerprint": fingerprint, "home": str(home), "published": False}
+        durable_json(marker, reservation)
+    if (not isinstance(reservation, dict) or reservation.get("fingerprint") != fingerprint
+            or not isinstance(reservation.get("home"), str)
+            or type(reservation.get("published")) is not bool):
+        raise ValueError("submission key already belongs to a different or invalid request")
+    pinned_home = Path(reservation["home"])
+    if pinned_home not in lane_homes(ROOT).values():
+        raise ValueError(f"submission key belongs to a lane that is unavailable: {pinned_home}")
+    job = pinned_home / key
+    try:
+        receipt = json.loads((job / "job.json").read_text())
+    except FileNotFoundError:
+        if reservation["published"]:
+            raise ValueError(f"submission key {key} has no retained job receipt")
+    else:
+        if (not isinstance(receipt, dict) or receipt.get("submission_key") != key
+                or receipt.get("id") != key or receipt.get("job") != str(job)):
+            raise ValueError(f"invalid job receipt for submission key {key}")
+        if not reservation["published"]:
+            sync_directory(pinned_home)
+            durable_json(marker, dict(reservation, published=True))
+        return job, marker, reservation, receipt
+    # Complete a reservation interrupted before it wrote a job receipt. The
+    # queue always publishes the receipt and reservation before invoking systemd.
+    if pinned_home != home:
+        raise ValueError(f"unpublished submission key {key} requires its original lane: {pinned_home}")
+    return job, marker, reservation, None
+
+
+def submit(args, home, repo, revision, driver_name, driver, fields):
+    if dirty := output("git", "status", "--porcelain", "--untracked-files=all", cwd=repo):
+        raise ValueError(f"commit the candidate first; dirty edits are not queued:\n{dirty}")
+    common = output("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=repo)
+    hook = completion.configured_hook()
+    retry_completion = os.environ.get("PWQ_COMPLETION_RETRY") == "1"
+    if retry_completion and not hook:
+        raise ValueError("PWQ_COMPLETION_RETRY=1 requires PWQ_COMPLETION_HOOK")
+    link = None
+    journal = nullcontext()
+    if args.task is not None:
+        import task_link
+        link = task_link.bind(args.task, args.attempt)
+        journal = task_link.submission_lock(link, repo, revision, common)
+    single = getattr(args, "single", None)
+    automatic = not args.lane and not single and "build_signature" in fields
+    data = dict(common=common, driver=driver_name, kind=args.action, **fields)
+    if automatic:
+        data["auto_route"] = True
+    data["resource_group"] = os.environ.get(GROUP_ENV) or None
+    data["state_home"] = state_home()
+    if branch := checkout_branch(repo, revision):
+        data["checkout_branch"] = branch
+    key = args.submission_key
+    if key:
+        request = dict(data, revision=revision, checkout=str(repo), lane=args.lane, single=single,
+                       changes=args.changes, link=link, hook=hook, retry_completion=retry_completion)
+        fingerprint = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+    launch_error = None
+    # Take the journal first, then local admission. Routing takes the host lock
+    # before submission. The nonblocking launch never waits on worker admission.
+    with journal as record_submission, route_submission(home, data, automatic) as (home, decision_fd):
+        ident = key or uuid.uuid4().hex
+        job = home / ident
+        if key:
+            job, marker, reservation, receipt = keyed_submission(home, key, fingerprint)
+            if receipt is not None:
+                return receipt
+            data["submission_key"] = key
+            if job.is_symlink() or job.is_dir() and any(path.name != "run.log" or path.is_symlink()
+                                                        for path in job.iterdir()):
+                raise ValueError(f"unexpected contents in unpublished submission directory: {job}")
+        changes = args.changes if args.changes else count_changes(repo, revision, home)
+        if note := consolidation_note(args.action, changes, single):
+            print(note, file=sys.stderr)
+        job.mkdir(exist_ok=bool(key))
+        log = job / "run.log"
+        log.touch()
+        unit = f"roadside-queue-{ident}.service"
+        data.update(id=ident, unit=unit, state="queued", revision=revision, checkout=str(repo),
+                    submitted=time.time(), job=str(job), log=str(log), changes=changes)
+        if single:
+            data["single"] = single
+        if link:
+            data["task_link"] = link
+        write = durable_json if retry_completion or key else save
+        write(job / "job.json", data)
+        if key:
+            sync_directory(home)
+            durable_json(marker, dict(reservation, published=True))
+        # Every unit starts at once and waits in take_lane(), which picks by rank, not by submission.
+        cmd = ["systemd-run", "--user", "--quiet", "--collect", "--no-block",
+               "--service-type=oneshot", "--unit", unit, "-p", "TimeoutStartSec=infinity",
+               "--setenv=PATH", f"--setenv=ROADSIDE_QUEUE_HOME={home}",
+               f"--setenv={STATE_HOME_ENV}={data['state_home']}"]
+        if "build_signature" in data:
+            cmd.extend(["-p", "MemoryAccounting=yes"])
+        for key in ("ROADSIDE_QUEUE_MIN_MEM_GB", "ROADSIDE_QUEUE_MEM_WAIT_S",
+                    "ROADSIDE_QUEUE_MIN_DISK_GB", "ROADSIDE_QUEUE_DISK_WAIT_S",
+                    "ROADSIDE_QUEUE_JOB_LIMIT_S", "ROADSIDE_QUEUE_AGING_S", *driver.ENV_NAMES):
+            if key != STATE_HOME_ENV and key in os.environ:
+                cmd.append(f"--setenv={key}")
+        worker = [sys.executable, str(SCRIPT), "_run", ident]
+        if hook:
+            cmd.append("--setenv=PWQ_COMPLETION_HOOK")
+        if link or hook or data.get("isolated_walks") is True:
+            # The stop hook belongs to the unit, so it also runs on a stop or
+            # early worker failure. Pass literal arguments without a shell.
+            worker = [sys.executable, "-IB", str(SCRIPT), "_run", ident]
+            finish = [*worker[:-2], "_finish", ident]
+            command = " ".join(json.dumps(part, ensure_ascii=False) for part in finish)
+            cmd.extend(["--expand-environment=no", "-p", f"ExecStopPostEx=:{command}"])
+        if link:
+            try:
+                record_submission(data)
+            except ValueError:
+                shutil.rmtree(job)
+                raise
+        try:
+            if retry_completion:
+                completion.register(job, hook)
+            # Keep the decision lock until systemd-run exits even if the CLI
+            # is killed before returning its receipt to the caller.
+            subprocess.run([*cmd, *worker], check=True, pass_fds=(decision_fd,) if key else ())
+        except (OSError, subprocess.CalledProcessError) as err:
+            if not link:
+                completion.save_result(job / "job.json", dict(
+                    data, state="failed", ended=time.time(), error=str(err),
+                    **({"exit_code": err.returncode} if isinstance(err, subprocess.CalledProcessError) else {})))
+                raise
+            launch_error = err
+    if launch_error is not None:
+        details = {"exit_code": launch_error.returncode} if isinstance(launch_error, subprocess.CalledProcessError) else {}
+        task_link.finish(job, "failed", f"could not start the queue unit: {launch_error}", **details)
+        raise launch_error
+    return data
+
+
+def snapshot(data):
+    common = data["common"]
+    key = repo_key(common)
+    path = execution_home(data) / "snapshots" / key
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError(f"queue snapshot must be private to this lane; symlink at {path} or its parent")
+    if not path.exists():
+        path.parent.mkdir(exist_ok=True)
+        subprocess.run(["git", "--git-dir", common, "worktree", "add", "--detach",
+                        str(path), data["revision"]], check=True, pass_fds=lane_fds())
+    else:
+        top, git_dir, actual = output("git", "rev-parse", "--path-format=absolute", "--show-toplevel",
+                                      "--absolute-git-dir", "--git-common-dir", cwd=path).splitlines()
+        if Path(top) != path or actual != common or git_dir == common or path == Path(data["checkout"]).resolve():
+            raise ValueError(f"queue snapshot is not the lane's linked checkout: {path}")
+        dirty = output("git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=all", cwd=path)
+        if dirty:
+            raise ValueError(f"queue checkout changed; inspect {path} (nothing was discarded):\n{dirty}")
+        if output("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=path) != "HEAD":
+            raise ValueError(f"queue checkout is not detached: {path}")
+        subprocess.run(["git", "switch", "--detach", data["revision"]], cwd=path, check=True,
+                       pass_fds=lane_fds())
+    return path
+
+
+BUILTINS = ("roadside", "commands")
+
+
+def load_driver(name):
+    if not isinstance(name, str) or not name:
+        raise ValueError("driver must be a nonempty name or path")
+    builtin = SCRIPT.parent / "drivers" / f"{name}.py"
+    path = builtin if name in BUILTINS else Path(name).resolve()
+    if not path.is_file():
+        raise ValueError(f"unknown driver: {name}")
+    spec = importlib.util.spec_from_file_location("pwq_driver", path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"driver must be a Python module: {path}")
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    return (name if path == builtin else str(path)), driver
+
+
+def committed_config(repo, revision):
+    # Inspect the tree entry before reading its contents: a symlink is a blob too.
+    entry = output("git", "ls-tree", revision, "--", "pwq.json", cwd=repo)
+    if not entry:
+        return {}
+    if entry.split()[0] not in ("100644", "100755"):
+        raise ValueError("pwq.json must be a regular file")
+    result = subprocess.run(["git", "show", f"{revision}:pwq.json"], cwd=repo,
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(f"cannot read committed pwq.json: {result.stderr.strip()}")
+    config = json.loads(result.stdout)
+    if not isinstance(config, dict):
+        raise ValueError("pwq.json must be an object")
+    if "driver" in config and config["driver"] not in BUILTINS:
+        raise ValueError(f"unknown pwq.json driver: {config['driver']!r}; "
+                         "only --driver or PWQ_DRIVER may load a custom module")
+    return config
+
+
+def select_driver(explicit, repo, revision, *, task_linked=False):
+    config = committed_config(repo, revision) if repo is not None else {}
+    # The first project was Roadside; its historical revisions lack pwq.json.
+    # Keep those revisions (and existing submitters) working.
+    override = explicit or os.getenv("PWQ_DRIVER")
+    name = override or config.get("driver", "commands" if "phases" in config else "roadside")
+    if task_linked and name not in BUILTINS:
+        raise ValueError("task-linked jobs require a built-in queue driver")
+    name, driver = load_driver(name)
+    if name == "commands" and config.get("parallel_builds") is True and isinstance(config.get("phases"), dict):
+        for phase in config["phases"]:
+            if phase in driver.PHASES:
+                continue
+            if phase in ADMIN or phase == "walk" or not re.fullmatch(r"[a-z][a-z0-9_-]*", phase):
+                raise ValueError(f"invalid custom build phase: {phase!r}")
+            driver.PHASES[phase] = "custom non-interactive build phase"
+    return name, driver, config
+
+
+def execution_home(data):
+    return Path(data["execution_home"]) if "execution_home" in data else ROOT
+
+
+def prepare_job(data, driver):
+    tree = snapshot(data)
+    home = execution_home(data)
+    if "build_signature" in data and not private_build_paths(home, data["common"]):
+        raise ValueError(f"queue build paths must be private to this lane: {home}")
+    job = Path(data["job"])
+    env = driver.prepare(data, tree, job)
+    env[STATE_HOME_ENV] = data.get("state_home") or state_home()
+    # The receipt owns the group, even when the worker or committed config
+    # supplies a different environment. Old receipts are ungrouped.
+    env.pop(GROUP_ENV, None)
+    if group := data.get("resource_group"):
+        env[GROUP_ENV] = group
+    env.pop(CPU_LIMIT_ENV, None)
+    if jobs := data.get("cpu_jobs_limit"):
+        env.update({CPU_LIMIT_ENV: str(jobs), "PWQ_JOBS": str(jobs)})
+    return tree, env
+
+
+JOB_LIMIT_S = float(os.environ.get("ROADSIDE_QUEUE_JOB_LIMIT_S", "7200"))
+
+
+def better_job_waiting(data, home=None):
+    """Whether an eligible queued job outranks this one."""
+    mine = rank(data, time.time())
+    # A worker with a resource wait rechecks it before competing for the lane.
+    candidates = ((other, path) for ranked, other, path in waiting_jobs(home)
+                  if ranked > mine and other["id"] != data["id"] and not other.get("wait_reason"))
+    return any(status(path, observed)["state"] not in TERMINAL
+               for _, path, observed in scan_units(candidates))
+
+
+def aged_candidates(data, homes, home, active, now):
+    mine = rank(data, now)
+    for other_home in homes:
+        if other_home == home or build_admission.locked(other_home / "lane.lock"):
+            continue
+        for ranked, other, path in waiting_jobs(other_home):
+            if not ranked[0] or ranked <= mine:
+                break
+            if other["id"] == data["id"] or other.get("state_home") != data.get("state_home"):
+                continue
+            managed = "build_signature" in other
+            serial = other.get("single") or other.get("serial_admission")
+            if active and (not managed or serial or len(active) >= build_admission.BUILD_SLOTS):
+                continue
+            yield other, path
+
+
+def older_ready_job(data, homes, home, active, now):
+    """Reserve shared capacity for an aged job that can actually use its own free lane."""
+    if any(job is None for job in active):
+        return False
+    candidates = aged_candidates(data, homes, home, active, now)
+    for other, path, observed in scan_units(candidates):
+        try:
+            other_home = path.parent
+            _, driver = load_driver(other.get("driver", "roadside"))
+            holds, checks = resource_snapshot(other, other_home)
+            cpu = cpu_headroom(holds)
+            if resource_wait(other, driver, holds, checks, cpu)[0]:
+                continue
+            if active:
+                candidate = dict(other, build_jobs=min(build_admission.build_jobs(), cpu)
+                                 if cpu is not None else build_admission.build_jobs())
+                peak = build_estimate(candidate, other_home, now)
+                if not build_admission.fits(peak, active, now, holds.get("ram_gb", 0)):
+                    continue
+            if status(path, observed)["state"] not in TERMINAL:
+                return True
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+            continue
+    return False
+
+
+def admit_home(lane, data, admission, host, measurable, hold, driver, home):
+    holds, disk_checks = resource_snapshot(data, home)
+    cpu = cpu_headroom(holds)
+    reason, resource, timeout = resource_wait(data, driver, holds, disk_checks, cpu)
+    if reason:
+        return None, reason, None, resource, timeout
+    data.pop("cpu_jobs_limit", None)
+    if cpu is not None:
+        data["cpu_jobs_limit"] = min(build_admission.build_jobs(), cpu)
+    if host is not None:
+        data["build_jobs"] = data.get("cpu_jobs_limit") or build_admission.build_jobs()
+    reservation, reason, admission_wait = try_admit(
+        lane, data, admission, host, measurable, holds.get("ram_gb", 0), hold)
+    return reservation, reason, admission_wait, None, None
+
+
+def open_spare_lock(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
+def record_wait(record, data, reason, admission_wait=None):
+    before = (data.get("wait_reason"), data.get("admission_wait"))
+    for key, message in (("wait_reason", reason), ("admission_wait", admission_wait)):
+        if message:
+            data[key] = message
+        else:
+            data.pop(key, None)
+    if before != (reason, admission_wait):
+        save(record, data)
+
+
+def reclaim_artifacts():
+    try:
+        if reclaimed := isolated_walks.reclaim_abandoned(lane_homes(ROOT).values()):
+            print(f"pwq: reclaimed {reclaimed} abandoned playtest scratch directories", flush=True)
+    except (OSError, ValueError) as err:
+        print(f"pwq: could not reclaim abandoned playtest scratch: {err}", file=sys.stderr, flush=True)
+    try:
+        if summary := artifact_retention.reclaim(ROOT):
+            print(f"pwq: {summary}", flush=True)
+    except (OSError, ValueError) as err:
+        print(f"pwq: could not reclaim obsolete executable copies: {err}", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def take_lane(lane, data, record, *, build_hold=None):
+    """Admit by rank, then confirm resources after preparing the snapshot."""
+    data.pop("execution_home", None)  # A restarted worker must acquire fresh admission.
+    admission = build_admission.Admission(ROOT)
+    managed = "build_signature" in data
+    host = build_admission.HostAdmission() if managed else None
+    measurable = managed and build_admission.service_peak_bytes(data["unit"]) is not None
+    _, driver = load_driver(data.get("driver", "roadside"))
+    timed_resource, waiting_since = None, 0
+    while True:
+        with ExitStack() as hold, ExitStack() as attempt:
+            home, chosen_lane = ROOT, lane
+            with admission.lock(), (host.lock() if host is not None else nullcontext()):
+                reservation, reason, admission_wait, resource, timeout = admit_home(
+                    lane, data, admission, host, measurable, hold, driver, ROOT)
+                if (reservation is None and measurable and data.get("auto_route") is True
+                        and not data.get("single") and not data.get("serial_admission")
+                        and not better_job_waiting(data, ROOT)):
+                    spare, spare_wait = choose_home(ROOT, data, admission, host, queued=True)
+                    if spare_wait and admission_wait:
+                        admission_wait += f" ({spare_wait})"
+                    if spare != ROOT:
+                        try:
+                            spare_lane = hold.enter_context(
+                                open(spare / "lane.lock", "a", opener=open_spare_lock))
+                        except OSError:
+                            pass
+                        else:
+                            data["execution_home"] = str(spare)
+                            reservation, *_ = admit_home(
+                                spare_lane, data, admission, host, measurable, hold, driver, spare)
+                            if reservation is None:
+                                data.pop("execution_home")
+                            else:
+                                home, chosen_lane = spare, spare_lane
+                if reservation is not None:
+                    hold.enter_context(reservation)
+                else:
+                    record_wait(record, data, reason, admission_wait)
+            if reservation is not None:
+                # Bound preparation and execution while leaving resource waits untimed by the job limit.
+                started = time.time()
+                limit = threading.Timer(JOB_LIMIT_S, lambda: subprocess.run(
+                    ["systemctl", "--user", "stop", data["unit"]], check=False))
+                limit.daemon = True
+                limit.start()
+                attempt.callback(limit.cancel)
+                hold.enter_context(keep_lane_for_children(chosen_lane, reservation if managed else None))
+                if managed:
+                    key = repo_key(data["common"])
+                    data["cold_cache"] = (
+                        private_build_paths(home, data["common"])
+                        and not (home / "cache" / key).exists()
+                        and not (home / "snapshots" / key / "target").exists()
+                    )
+                tree, env = prepare_job(data, driver)
+                with admission.lock():
+                    holds, disk_checks = resource_snapshot(data, home)
+                    cpu = cpu_headroom(holds)
+                    reason, resource, timeout = resource_wait(data, driver, holds, disk_checks, cpu)
+                    if not reason and cpu is not None:
+                        jobs = data.get("cpu_jobs_limit") or build_admission.build_jobs()
+                        if cpu < jobs:
+                            reason = f"waiting to refresh CPU limit ({cpu} cores available)"
+                    if reason:
+                        data.pop("execution_home", None)
+                        record_wait(record, data, reason)
+                if not reason:
+                    data.pop("wait_reason", None)
+                    data.pop("admission_wait", None)
+                    if build_hold is not None:
+                        # The deadline belongs to the job, even after the build hold ends.
+                        build_hold.callback(lane.close)
+                        build_hold.enter_context(hold.pop_all())
+                    yield driver, tree, env, started
+                    return
+        if reservation is not None and chosen_lane is lane:
+            fcntl.flock(lane, fcntl.LOCK_UN)
+        if resource != timed_resource:
+            if resource == "disk":
+                reclaim_artifacts()
+            timed_resource, waiting_since = resource, time.monotonic()
+        if timeout is not None:
+            now = time.monotonic()
+            if now - waiting_since >= timeout:
+                raise ValueError(f"{reason} after {timeout:g} s")
+        build_admission.wait_for_release(admission, host)
+
+
+def try_admit(lane, data, admission, host, measurable, foreign_ram, hold):
+    if not build_admission.try_lock(lane):
+        return None, None, "waiting for this queue slot to become available"
+    reservation = None
+    try:
+        home = execution_home(data)
+        homes = tuple(lane_homes(ROOT).values())
+        active = admission.active(homes, exclude=home, host=host)
+        now = time.time()
+        managed = host is not None
+        serial = data.get("serial_admission", False) or (managed and data.get("single"))
+        if managed and len(active) >= build_admission.BUILD_SLOTS:
+            return None, f"waiting for parallel build slots (limit {build_admission.BUILD_SLOTS})", None
+        if active and (serial or any(job is None for job in active)):
+            return None, None, "waiting for an exclusive queue operation to finish"
+        peak, missing = None, "service memory accounting unavailable"
+        window = build_admission.SHORT_S
+        if measurable and not serial:
+            cache = build_cache_state(home, data["common"])
+            measured, missing = build_admission.measured_estimate(data, home, cache, now)
+            if measured is not None:
+                peak = measured.peak_bytes
+                window = min(max(window, measured.longest_s), JOB_LIMIT_S)
+        blocker = None
+        if managed and (active or home != ROOT):
+            blocker = missing or build_admission.overlap_blocker(peak, active, now, foreign_ram)
+        if blocker:
+            reason = None
+            if not missing and foreign_ram and build_admission.fits(peak, active, now):
+                reason = f"waiting for parallel RAM budget ({foreign_ram:g} GiB reserved by other groups)"
+            admission_wait = f"waiting for active builds to finish ({blocker})"
+            return None, reason, None if reason else admission_wait
+        if not managed and any(job.get("managed") for job in active):
+            return None, None, "waiting for a managed build to finish"
+        if better_job_waiting(data, home) or older_ready_job(data, homes, home, active, now):
+            return None, None, "waiting behind a higher-priority job"
+        try:
+            hold.enter_context(admission.reserve(home, managed or serial, peak, now, overlap_window_s=window))
+        except OSError:
+            if active:
+                return None, None, "waiting for parallel admission state"
+            # The lane remains locked. Other workers will see an unknown entry.
+        reservation = (host.reserve(home, True, peak, now, overlap_window_s=window)
+                       if managed else nullcontext())
+        return reservation, None, None
+    finally:
+        if reservation is None:
+            fcntl.flock(lane, fcntl.LOCK_UN)
+
+
+def run(job, *, completion_hook=False):
+    record = job / "job.json"
+    data = json.loads(record.read_text())
+    os.environ[STATE_HOME_ENV] = data.get("state_home") or state_home()
+    isolated = data.get("driver") == "commands" and data.get("isolated_walks") is True
+    # Protect the shared checkout and caches independently of systemd ordering.
+    with ((ROOT / "lane.lock").open("a") as lane, Path(data["log"]).open("a", buffering=1) as log,
+          ExitStack() as deadline, ExitStack() as build_hold):
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+        try:
+            data["admission_policy_version"] = build_admission.POLICY_VERSION
+            save(record, data)
+            with ExitStack() as scratch:
+                driver, tree, env, started = deadline.enter_context(
+                    take_lane(lane, data, record, build_hold=build_hold if isolated else None))
+                data.update(state="running", started=started, wait_s=round(started - data["submitted"], 3))
+                save(record, data)
+                if isolated:
+                    directory, lease = scratch.enter_context(
+                        isolated_walks.leased_scratch(job, data["phases"]["verify"].get("keep", [])))
+                    walk_tree, walk_env = driver.perform(data, tree, job, record, env, isolated_dir=directory)
+                else:
+                    driver.perform(data, tree, job, record, env)
+                if isolated:
+                    try:
+                        with build_admission.Admission(ROOT).lock():
+                            data["playtest_active"] = True
+                            save(record, data)
+                            # A surviving build child still protects its snapshot.
+                            build_hold.close()
+                        driver.perform_isolated_walks(data, walk_tree, job, walk_env, lease)
+                    finally:
+                        data["playtest_active"] = False
+            data.update(state="passed", exit_code=0)
+        except Exception as err:
+            print(err, file=sys.stderr, flush=True)
+            data.pop("wait_reason", None)
+            data.pop("admission_wait", None)
+            data.update(state="failed", exit_code=getattr(err, "returncode", 1), error=str(err))
+        if "started" in data:
+            if peak := build_admission.service_peak_bytes(data["unit"]):
+                data["peak_bytes"] = peak
+                print(f"peak RAM of this job: {peak / 2**30:.1f} GiB", flush=True)
+            if data["state"] == "passed" and "build_signature" in data:
+                data["cache_state"] = build_cache_state(execution_home(data), data["common"], record=True)
+        data["ended"] = time.time()
+        if "started" in data:
+            data["run_s"] = round(data["ended"] - data["started"], 3)
+        completion.save_result(record, data)
+    if (data["kind"] in artifact_retention.BUILD_KINDS and not completion_hook
+            and "task_link" not in data and not isolated):
+        reclaim_artifacts()
+    return data["exit_code"]
+
+
+def unit_load_states(records):
+    """Read exact queue-unit names together. An unknown result needs a direct lookup."""
+    units = {data.get("unit") for data, _ in records if isinstance(data.get("unit"), str)
+             and re.fullmatch(r"roadside-queue-[0-9a-f]{32}\.service", data["unit"])}
+    if len(units) < 2:
+        return {}
+    try:
+        result = subprocess.check_output(
+            ["systemctl", "--user", "show", "-p", "Id", "-p", "LoadState", "--", *sorted(units)],
+            stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return {}
+    states = {}
+    for block in result.split("\n\n"):
+        fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        unit, state = fields.get("Id"), fields.get("LoadState")
+        if unit in units and state in {"loaded", "not-found"}:
+            states[unit] = state
+    return states
+
+
+def scan_units(records):
+    """Keep the one-candidate fast path and scope batch results to this scan."""
+    records = iter(records)
+    first = next(records, None)
+    if first is not None:
+        data, path = first
+        yield data, path, {}
+    # Bound speculative lookups when the next candidate ends the scan.
+    while batch := list(islice(records, 16)):
+        observed = unit_load_states(batch)
+        for data, path in batch:
+            yield data, path, observed
+
+
+def report_admission_policy(data):
+    expected = build_admission.POLICY_VERSION
+    loaded = data.get("admission_policy_version")
+    if type(loaded) is not int:
+        policy_status = "unreported"
+    else:
+        policy_status = "current" if loaded == expected else "stale"
+    data.update(expected_admission_policy_version=expected, admission_policy_status=policy_status)
+
+
+def status(job, observed=None):
+    data = json.loads((job / "job.json").read_text())
+    if data["state"] not in TERMINAL:
+        # A queued unit is loaded but inactive while After= holds its start job.
+        unit = data["unit"]
+        state = (observed or {}).get(unit)
+        if state is None:
+            state = output("systemctl", "--user", "show", unit, "-p", "LoadState", "--value")
+        if state == "not-found":
+            # The worker may have finished between the file read and systemctl.
+            data = json.loads((job / "job.json").read_text())
+            if data["state"] not in TERMINAL:
+                data.update(state="interrupted", error="worker stopped without recording a result")
+    if data["state"] in TERMINAL:
+        if data.get("playtest_active") is True:
+            data["playtest_active"] = False
+    else:
+        report_admission_policy(data)
+    return data
+
+
+def cancel(job):
+    """Stop a queued or running job (its processes die with the unit)."""
+    data = status(job)
+    if data["state"] in TERMINAL:
+        return data
+    subprocess.run(["systemctl", "--user", "stop", data["unit"]], check=True)
+    if "task_link" in data:
+        import task_link
+        return task_link.finish(job, "interrupted", "cancelled")
+    data = json.loads((job / "job.json").read_text())
+    if data["state"] not in TERMINAL:
+        data.update(state="interrupted", error="cancelled", ended=time.time())
+        if data.get("playtest_active") is True:
+            data["playtest_active"] = False
+        completion.save_result(job / "job.json", data)
+    return data
+
+
+def recover_completion_result(job):
+    record = job / "job.json"
+    # Submission holds the lock from publication through systemd-run. Verify
+    # absence afterward to avoid interrupting a job that has yet to start.
+    with submission_lock(job.parent):
+        data = json.loads(record.read_text())
+        unit = f"roadside-queue-{job.name}.service"
+        if data.get("unit") != unit:
+            raise ValueError(f"{job.name}: unexpected queue unit in job record")
+        if output("systemctl", "--user", "show", unit, "-p", "LoadState", "--value") != "not-found":
+            return None
+        data = json.loads(record.read_text())
+    reason = "worker stopped without recording a result"
+    if "task_link" in data:
+        from task_link import finish
+        return finish(job, "interrupted", reason)
+    if data["state"] not in TERMINAL:
+        data.update(state="interrupted", ended=time.time(), error=reason)
+    if data.get("playtest_active") is True:
+        data["playtest_active"] = False
+    completion.save_result(record, data)
+    return data
+
+
+def recover_completions(p, ids):
+    hook = completion.configured_hook()
+    if not hook:
+        p.error("recover-completion requires PWQ_COMPLETION_HOOK")
+    if ids:
+        jobs = [job_dir(p, ident) for ident in ids]
+    else:
+        jobs = [path.parent for home in lane_homes(ROOT).values()
+                for path in home.glob(f"*/{completion.REQUEST}")
+                if re.fullmatch(r"[a-f0-9]{32}", path.parent.name) and not path.parent.is_symlink()]
+    failed = False
+    for job in jobs:
+        try:
+            requested = completion.requested_hook(job)
+            if requested != hook:
+                if ids:
+                    print(f"{job.name}: no retry request for this handler", file=sys.stderr)
+                    failed = True
+                continue
+            failed |= not completion.retry(job, hook, lambda: recover_completion_result(job))
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            print(f"{job.name}: {error}", file=sys.stderr)
+            failed = True
+    return int(failed)
+
+
+def old_jobs(days, *, keep_logs, dry_run):
+    """Yield finished jobs and hold exclusive leases on executables eligible for deletion."""
+    now = time.time()
+    cutoff = now - days * 86400
+    protected, in_use = artifact_retention.prune_protections(ROOT, now, explain=dry_run)
+    running = artifact_retention.running_executables()
+    for record in ROOT.glob("*/job.json"):
+        job = record.parent
+        if job.is_symlink() or record.is_symlink() or (not keep_logs and job in protected):
+            continue
+        data = build_admission.read_record(record)
+        if not data or data.get("playtest_active") is True or data.get("state") not in TERMINAL:
+            continue
+        if not keep_logs and completion.blocks_prune(job):
+            continue
+        ended = data.get("ended")
+        if type(ended) not in (int, float) or not 0 < ended < math.inf:
+            ended = record.stat().st_mtime
+        if ended > cutoff:
+            continue
+        common, revision = data.get("common"), data.get("revision")
+        if isinstance(common, str) and isinstance(revision, str) and (common, revision) in in_use:
+            continue
+        if data.get("isolated_walks") is True and any(
+                isolated_walks.SCRATCH_NAME.fullmatch(path.name) for path in job.glob("playtest-*")):
+            continue
+        kept = protected.get(job, set())
+        with ExitStack() as leases:
+            executables = (path for path in job.rglob("*")
+                           if path not in kept and not (keep_logs and path.name.endswith(LOG_ENDINGS))
+                           and not path.is_symlink() and path.is_file() and path.stat().st_mode & 0o111)
+            if all(leases.enter_context(artifact_retention.claim_copy(path, running)) is not None
+                   for path in executables):
+                yield job, kept
+
+
+def prune(days, dry_run):
+    """Remove old finished job directories while preserving protected builds."""
+    removed = freed = 0
+    for job, _ in old_jobs(days, keep_logs=False, dry_run=dry_run):
+        size = tree_size(job)
+        removed, freed = removed + 1, freed + size
+        if not dry_run:
+            shutil.rmtree(job)
+    verb = "would remove" if dry_run else "removed"
+    return f"{verb} {removed} finished jobs, {freed / 1e6:.1f} MB"
+
+
+def tree_size(folder):
+    return sum(f.lstat().st_size for f in folder.rglob("*") if f.is_file() and not f.is_symlink())
+
+
+def cache_dirs(key):
+    """What one project key grows: its PWQ_CACHE and the build output inside its snapshot worktree."""
+    cache, snapshots = ROOT / "cache", ROOT / "snapshots"
+    named = {}
+    if not cache.is_symlink():
+        named["cache"] = cache / key
+    if not snapshots.is_symlink() and not (snapshots / key).is_symlink():
+        named["snapshot target"] = snapshots / key / "target"
+    return {label: path for label, path in named.items() if not path.is_symlink() and path.is_dir()}
+
+
+def cache_keys():
+    names = {path.name for parent in (ROOT / "cache", ROOT / "snapshots")
+             if not parent.is_symlink() for path in parent.glob("*")}
+    return sorted(key for key in names if cache_dirs(key))
+
+
+def check_snapshot_target(target):
+    """Refuse to delete tracked files, including staged additions and deletions."""
+    tree = target.parent
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tree, env=env, stderr=subprocess.PIPE)
+
+    try:
+        if Path(os.fsdecode(git("rev-parse", "--show-toplevel")).rstrip("\n")).resolve() != tree.resolve():
+            raise ValueError(f"not a snapshot worktree: {tree}")
+        if git("ls-files", "-z", "--", "target") or git("ls-tree", "-z", "HEAD", "--", "target"):
+            raise ValueError(f"refusing to drop tracked files in {target}")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError(f"cannot verify snapshot worktree: {tree}") from exc
+
+
+def cache_report():
+    """One line per project key with the size of each directory it grows."""
+    return [f"cache {key}: " + ", ".join(f"{label} {tree_size(path) / 2**30:.1f} GiB"
+                                        for label, path in cache_dirs(key).items())
+            for key in cache_keys()]
+
+
+def drop_cache(key, dry_run):
+    """Delete a key's cache and snapshot target (never the snapshot worktree); refuses while a job runs."""
+    known = cache_keys()
+    if key not in known:
+        raise ValueError(f"no cache named {key!r}; known: {', '.join(known) or 'none'}")
+    with (ROOT / "lane.lock").open("a") as lane:
+        try:
+            fcntl.flock(lane, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("a job is running (the lane is held); drop the cache when it has finished") from None
+        dirs = cache_dirs(key)
+        if "snapshot target" in dirs:
+            check_snapshot_target(dirs["snapshot target"])
+        paths = list(dirs.values())
+        freed = sum(tree_size(path) for path in paths)
+        if not dry_run:
+            for path in paths:
+                shutil.rmtree(path)
+    return f"{'would drop' if dry_run else 'dropped'} cache {key}: {', '.join(map(str, paths))} ({freed / 2**30:.1f} GiB)"
+
+
+def strip_job(job, dry_run, kept):
+    """Delete a job's regular files that are not logs or records, and emptied folders. Returns (files, bytes)."""
+    files = freed = 0
+    # os.walk does not descend into linked folders; linked files fail the regular-file test.
+    for folder, _, names in os.walk(job, topdown=False):
+        for name in names:
+            path = Path(folder, name)
+            info = path.lstat()
+            if path in kept or name.endswith(LOG_ENDINGS) or not stat.S_ISREG(info.st_mode):
+                continue
+            files, freed = files + 1, freed + info.st_size
+            if not dry_run:
+                path.unlink()
+        if not dry_run and not os.listdir(folder):
+            os.rmdir(folder)
+    return files, freed
+
+
+def keep_logs(days, dry_run):
+    """Strip finished jobs older than `days` down to their logs and records."""
+    jobs = files = freed = 0
+    for job, kept in old_jobs(days, keep_logs=True, dry_run=dry_run):
+        count, size = strip_job(job, dry_run, kept)
+        jobs, files, freed = jobs + bool(count), files + count, freed + size
+    verb = "would delete" if dry_run else "deleted"
+    return f"{verb} {files} files from {jobs} finished jobs, {freed / 1e6:.1f} MB"
+
+
+def failure_context(data, lines):
+    """The first actionable failure and concise summary, else the log's tail."""
+    text = Path(data["log"]).read_text(errors="replace").splitlines()
+    test_failure = next((i for i, line in enumerate(text)
+                         if line == "failures:" and
+                         any(row.startswith("---- ") and row.endswith(" stdout ----")
+                             for row in text[i + 1:])), None)
+    if test_failure is not None and data["state"] != "passed":
+        start = next(i for i in range(test_failure + 1, len(text))
+                     if text[i].startswith("---- ") and text[i].endswith(" stdout ----"))
+        end = next((i for i in range(start + 1, len(text))
+                    if text[i].startswith("---- ") or text[i] == "failures:" or
+                    text[i].startswith("test result:")), len(text))
+        body = text[start:end]
+        summary = [line for line in text[end:]
+                   if line.startswith("test result: FAILED") or line.startswith("error: test failed")]
+        # Bound panic output even when the runner includes a full backtrace, while keeping
+        # the test header and its first actionable lines visible.
+        body = body[:max(1, lines)]
+        return [*body, *summary]
+    first = next((i for i, line in enumerate(text) if FAILURE.search(line)), None)
+    if first is None or data["state"] == "passed":
+        return text[-lines:]
+    return text[max(0, first - 3):first + lines]
+
+
+def short(data, id_width=8):
+    name = Path(data["checkout"]).name
+    _, driver = load_driver(data.get("driver", "roadside"))
+    what = driver.describe(data)
+    run_s = data.get("run_s", "-")
+    state = data["state"].rstrip("*")
+    reason = data.get("wait_reason") or data.get("admission_wait")
+    waiting = f" ({reason})" if state == "queued" and reason else ""
+    policy = ""
+    policy_status = data.get("admission_policy_status")
+    expected = data.get("expected_admission_policy_version")
+    if policy_status == "current":
+        policy = f" (admission policy v{expected})"
+    elif policy_status == "stale":
+        policy = f" (stale admission policy v{data['admission_policy_version']}, expected v{expected})"
+    elif policy_status == "unreported":
+        policy = f" (admission policy unreported, expected v{expected})"
+    detached = ""
+    if (state == "running" and data["kind"] == "verify"
+            and data.get("isolated_walks") is True and data.get("playtest_active") is True):
+        detached = " (detached playtest)"
+    execution = f" (execution home {Path(data['execution_home']).name})" if data.get("execution_home") else ""
+    return f"{data['id'][:id_width]} {data['kind']:5} {data['state']:11} {data['revision'][:8]} " \
+           f"{run_s!s:>8}s {name} {what} [{data.get('changes', 1)} changes]{waiting}{policy}{detached}{execution}"
+
+
+def peak_ram(data):
+    if type(data.get("peak_bytes")) is int and data["peak_bytes"] > 0:
+        return f"peak RAM of this job: {data['peak_bytes'] / 2**30:.1f} GiB"
+    if not data.get("log"):
+        return None
+    try:
+        with Path(data["log"]).open(errors="replace") as log:
+            return next((line.strip() for line in log if line.startswith("peak RAM of this job:")), None)
+    except OSError:
+        return None
+
+
+def lane_records(home):
+    """Newest first for history. Only unfinished records need a live unit check."""
+    records = sorted(home.glob("*/job.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+    for path in records:
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if data["state"] not in TERMINAL:
+            try:
+                data = status(path.parent)
+            except subprocess.CalledProcessError:
+                data["state"] += "*"
+                report_admission_policy(data)
+                print(f"{data['id']}: cannot verify unit, showing recorded state (*)", file=sys.stderr)
+        yield data
+
+
+def show_lane(name, records, args, width):
+    running, waiting, history = [], [], []
+    for data in records:
+        if data["state"].rstrip("*") == "queued":
+            waiting.append(data)
+        elif data["state"] in TERMINAL:
+            history.append(data)
+        else:
+            running.append(data)
+    now = time.time()
+    waiting.sort(key=lambda job: rank(job, now), reverse=True)
+    shown = running + waiting
+    if args.action == "list":
+        limit = len(history) if args.all else max(0, args.n - len(shown))
+        if limit < len(history):
+            print(f"lane {name}: showing {len(shown) + limit} of {len(shown) + len(history)} jobs "
+                  "(use list --all)", file=sys.stderr)
+        shown.extend(history[:limit])
+    if not shown:
+        print(f"{name:<5} idle")
+    for data in shown:
+        print(f"{name:<5} {short(data, width)}")
+        if peak := peak_ram(data):
+            print(f"{name:<5}   {peak}")
+
+
+def show_lanes(args):
+    homes = lane_homes(ROOT)
+    if len(homes) == 1:
+        return False
+    width = 32 if args.action == "list" and not args.short else 8
+    print(f"LANE  {'JOB':<{width}} KIND  STATE       REVISION      TIME CHECKOUT")
+    names = {str(home): name for name, home in homes.items()}
+    records = {name: [] for name in homes}
+    for name, home in homes.items():
+        for data in lane_records(home):
+            actual = name
+            if data["state"].rstrip("*") == "running":
+                actual = names.get(data.get("execution_home"), name)
+            records[actual].append(data)
+    for name, lane in records.items():
+        if not args.lane or args.lane == name:
+            show_lane(name, lane, args, width)
+    return True
+
+
+def parse():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("-C", "--checkout", default=".", help="submitting project worktree")
+    p.add_argument("--lane", metavar="NAME")
+    p.add_argument("--driver", help="driver name or Python module path (before the action)")
+    p.add_argument("--task", help="link the submission to a Dark Factory task under DF_DOCS")
+    p.add_argument("--attempt", metavar="N", help="Dark Factory attempt number (default: DF_ATTEMPT or 1)")
+    # Discover the pinned project's actions before constructing their parsers.
+    preliminary = argparse.ArgumentParser(add_help=False)
+    preliminary.add_argument("-C", "--checkout", default=".")
+    preliminary.add_argument("--driver")
+    preliminary.add_argument("--lane")
+    preliminary.add_argument("--task")
+    preliminary.add_argument("--attempt")
+    preliminary.add_argument("action", nargs="?")
+    preliminary.add_argument("rest", nargs=argparse.REMAINDER)
+    before, _ = preliminary.parse_known_args()
+    repo = revision = driver_name = driver = config = None
+    actions = {}
+    if before.action not in ADMIN:
+        task_linked = before.task is not None or "DF_TASK" in os.environ
+        if not task_linked and (before.attempt is not None or "DF_ATTEMPT" in os.environ):
+            p.error("--attempt or DF_ATTEMPT requires --task or DF_TASK")
+        try:
+            repo = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"],
+                                               cwd=before.checkout, text=True,
+                                               stderr=subprocess.DEVNULL).strip())
+        except (OSError, subprocess.CalledProcessError):
+            if before.action and before.rest not in (["-h"], ["--help"]):
+                raise ValueError("submit from a Git checkout (or use -C CHECKOUT)")
+        if repo is not None:
+            revision = output("git", "rev-parse", "HEAD", cwd=repo)
+        driver_name, driver, config = select_driver(before.driver, repo, revision, task_linked=task_linked)
+        actions = driver.actions(config)
+    sub = p.add_subparsers(dest="action", required=True)
+    for action, help_line in actions.items():
+        s = sub.add_parser(action, help=help_line)
+        s.add_argument("--lane", metavar="NAME", default=argparse.SUPPRESS)
+        s.add_argument("--changes", type=int, default=0, metavar="N",
+                       help="changes this job carries (default: counted from the revision's history)")
+        s.add_argument("--submission-key", metavar="HEX",
+                       help="reuse the receipt for an identical submission with this 32-digit hexadecimal key")
+        if action != "check":
+            s.add_argument("--single", metavar="REASON",
+                           help=f"why this job must run alone though it carries fewer than "
+                                f"{CONSOLIDATE_BELOW} changes (recorded; silences the consolidation note)")
+        driver.add_options(s, action)
+    for action in ("status", "wait", "watch", "cancel", "log"):
+        s = sub.add_parser(action)
+        s.add_argument("ids", nargs="+" if action in ("status", "wait", "watch") else 1, metavar="id")
+        if action in ("wait", "watch"):
+            s.add_argument("--timeout", type=int, default=0, help="give up after S seconds (exit 2)")
+        if action == "log":
+            s.add_argument("-n", type=int, default=30, help="lines of context")
+    sub.add_parser("_run").add_argument("id")
+    sub.add_parser("_finish").add_argument("id")
+    s = sub.add_parser("recover-completion", help="retry opted-in completion hooks after unit exit")
+    s.add_argument("ids", nargs="*", metavar="id", help="job IDs (default: all matching the configured handler)")
+    s = sub.add_parser("list", help="show recent jobs (20 by default)")
+    s.add_argument("--lane", metavar="NAME", default=argparse.SUPPRESS)
+    s.add_argument("--short", action="store_true", help="abbreviate job IDs")
+    limit = s.add_mutually_exclusive_group()
+    limit.add_argument("-n", type=int, default=20, metavar="N", help="show the N most recent jobs")
+    limit.add_argument("--all", action="store_true", help="show all jobs")
+    s = sub.add_parser("queue", help="show waiters in priority order and active jobs across lanes")
+    s.add_argument("--lane", metavar="NAME", default=argparse.SUPPRESS)
+    s = sub.add_parser("prune", help="remove old finished job directories")
+    s.add_argument("--days", type=float, help="minimum age in days (7 for jobs, 0 for executable copies)")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--artifacts-only", action="store_true",
+                      help="reclaim old, superseded executable copies across sibling lanes")
+    s.add_argument("--drop-cache", metavar="KEY",
+                   help="also delete that project key's cache and snapshot target (listed by prune; never by default)")
+    s.add_argument("--keep-logs", action="store_true",
+                   help=f"keep the jobs and their {' '.join(LOG_ENDINGS)} files, delete their other files")
+    args = p.parse_args()
+    if args.action == "prune" and args.artifacts_only and (args.keep_logs or args.drop_cache is not None):
+        p.error("--artifacts-only cannot be combined with --keep-logs or --drop-cache")
+    if args.action == "list" and args.n < 1:
+        p.error("list -n requires a positive job count")
+    home = ROOT
+    if args.lane is not None:
+        if args.action not in actions and args.action not in ("list", "queue"):
+            p.error("--lane applies to submissions, list and queue")
+        homes = lane_homes(ROOT)
+        if args.lane not in homes:
+            p.error(f"unknown lane: {args.lane}")
+        home = homes[args.lane]
+    fields = None
+    if args.action in actions:
+        if args.submission_key is not None and not re.fullmatch(r"[a-f0-9]{32}", args.submission_key):
+            p.error("--submission-key requires 32 lowercase hexadecimal digits")
+        if args.task is None:
+            args.task = os.environ.get("DF_TASK")
+        if args.attempt is None:
+            args.attempt = os.environ.get("DF_ATTEMPT")
+        if args.attempt is None:
+            args.attempt = "1"
+        try:
+            fields = driver.validate(args, config, home)
+            if args.action == "verify" and os.getenv("DF_ISOLATED_WALKS") == "1":
+                if driver_name != "commands":
+                    raise ValueError("DF_ISOLATED_WALKS requires the commands driver")
+                driver.validate_isolated_walks(fields["phases"])
+                fields["isolated_walks"] = True
+            if driver_name == "commands" and config.get("parallel_builds") is True:
+                data = dict(kind=args.action, **fields)
+                if signature := build_admission.build_signature(driver, data):
+                    fields.update(build_signature=signature, build_jobs=build_admission.build_jobs(),
+                                  build_mem_gb=driver.memory(data))
+        except ValueError as err:
+            p.error(str(err))
+    elif args.task is not None or args.attempt is not None:
+        p.error("--task and --attempt apply to submissions")
+    return p, args, (home, repo, revision, driver_name, driver, fields)
+
+
+def job_dir(p, ident, *, worker=False):
+    if not re.fullmatch(r"[a-f0-9]{32}", ident):
+        p.error("invalid job ID")
+    if worker:
+        return ROOT / ident
+    for home in lane_homes(ROOT).values():
+        if (home / ident / "job.json").is_file():
+            return home / ident
+    p.error(f"unknown job ID: {ident}")
+
+
+def use_existing_user_bus():
+    """Fill in missing systemd client settings for shells outside the login session."""
+    if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
+        return
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    bus = runtime / "bus"
+    try:
+        if not bus.is_absolute() or not bus.is_socket():
+            return
+    except OSError:
+        return
+    os.environ.setdefault("XDG_RUNTIME_DIR", str(runtime))
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={quote_from_bytes(os.fsencode(bus))}"
+
+
+def main():
+    os.umask(0o077)
+    # A worker may submit to the real queue without guarding the queue itself.
+    worker_bin = os.environ.pop("DF_WORKER_PATH_PREFIX", None)
+    if worker_bin:
+        os.environ["PATH"] = os.pathsep.join(part for part in os.get_exec_path() if part != worker_bin)
+    p, args, submission = parse()
+    use_existing_user_bus()
+    if submission[-1] is not None:
+        print(json.dumps(submit(args, *submission)))
+        return 0
+    if args.action in ("list", "queue") and show_lanes(args):
+        return 0
+    if args.action == "list":
+        records = sorted(ROOT.glob("*/job.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+        shown = records if args.all else records[:args.n]
+        for path in shown:
+            data = status(path.parent)
+            print(short(data) if args.short else json.dumps(data))
+        if len(shown) < len(records):
+            print(f"showing {len(shown)} of {len(records)} jobs (use list --all)", file=sys.stderr)
+        return 0
+    if args.action == "queue":
+        now = time.time()
+        # A record whose unit is gone (a host restart) is not waiting: status() says so.
+        live = [(ranked, data) for ranked, _, path in waiting_jobs() if (data := status(path))["state"] == "queued"]
+        for place, (ranked, data) in enumerate(live, 1):
+            priority = "aged" if ranked[0] else str(ranked[1])
+            print(f"{place:2} rank {priority:>4} {short(data)} waited {(now - data['submitted']) / 60:.0f} min")
+        return 0
+    if args.action == "prune":
+        try:  # before anything is pruned, so a bad name or a busy lane changes nothing
+            if args.artifacts_only:
+                days = args.days if args.days is not None else artifact_retention.KEEP_DAYS
+                print(artifact_retention.reclaim(ROOT, days, dry_run=args.dry_run))
+                return 0
+            dropped = drop_cache(args.drop_cache, args.dry_run) if args.drop_cache is not None else None
+            days = args.days if args.days is not None else 7
+            with artifact_retention.maintenance(ROOT, args.dry_run) as acquired:
+                if acquired:
+                    print((keep_logs if args.keep_logs else prune)(days, args.dry_run))
+                else:
+                    print("artifact maintenance already running")
+        except (OSError, ValueError) as err:
+            p.error(str(err))
+        for line in cache_report() + ([dropped] if dropped else []):
+            print(line)
+        return 0
+    if args.action == "_run":
+        hook = os.environ.pop("PWQ_COMPLETION_HOOK", None)
+        return run(job_dir(p, args.id, worker=True), completion_hook=bool(hook))
+    if args.action == "recover-completion":
+        return recover_completions(p, args.ids)
+    if args.action == "_finish":
+        job = job_dir(p, args.id, worker=True)
+        record = job / "job.json"
+        data = json.loads(record.read_text())
+        if data.get("playtest_active") is True:
+            data["playtest_active"] = False
+            save(record, data)
+        if "task_link" in data:
+            from task_link import service_stopped
+            service_stopped(job)
+            data = json.loads(record.read_text())
+        elif data["state"] not in TERMINAL:
+            data.update(state="interrupted", ended=time.time(), error="worker stopped without recording a result")
+            completion.save_result(record, data)
+        if hook := os.environ.get("PWQ_COMPLETION_HOOK"):
+            if completion.requested_hook(job) is not None:
+                completion.retry(job, hook, lambda: data)
+            else:
+                completion.notify(job, hook, data)
+        if data["kind"] in artifact_retention.BUILD_KINDS:
+            reclaim_artifacts()
+        return 0
+    if args.action == "log":
+        print("\n".join(failure_context(status(job_dir(p, args.ids[0])), args.n)))
+        return 0
+    jobs = [job_dir(p, ident) for ident in args.ids]
+    if args.action == "watch":
+        return completion.watch(jobs, status, TERMINAL, args.timeout)
+    if args.action == "cancel":
+        for job in jobs:
+            print(json.dumps(cancel(job)))
+        return 0
+    deadline = time.monotonic() + args.timeout if args.action == "wait" and args.timeout else None
+    failed = False
+    for job in jobs:
+        if args.action == "wait":
+            data = completion.wait(job, status, TERMINAL, deadline)
+            if data["state"] not in TERMINAL:
+                print(json.dumps(data))
+                return 2
+        else:
+            data = status(job)
+        print(json.dumps(data))
+        failed = failed or (args.action == "wait" and data["state"] != "passed")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))

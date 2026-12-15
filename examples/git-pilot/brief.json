@@ -1,0 +1,27 @@
+{
+  "id": "count-formatting",
+  "name": "Git formatting pilot",
+  "outcome": "format_count(1) returns '1 item'; preserve '0 items' and '2 items'.",
+  "revision": "1",
+  "inputs": {"base_commit": "$BASE"},
+  "scope": "Temporary fixture, local feature branches only, no remotes.",
+  "approval_policy": "explicit",
+  "budget": {},
+  "tasks": [
+    {
+      "id": "format-count",
+      "depends_on": [],
+      "checks": ["zero", "one", "two"],
+      "workspace": "$WORKER",
+      "artifacts": ["count.py", "test_count.py"],
+      "delivery": {
+        "adapter": "git",
+        "source": "$WORKER",
+        "destination": "$DESTINATION",
+        "expected_base": "$BASE",
+        "branch": "pilot-worker",
+        "target_branch": "pilot-integration"
+      }
+    }
+  ]
+}

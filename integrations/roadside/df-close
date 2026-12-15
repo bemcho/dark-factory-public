@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Record an explicit Dark Factory close-out and verify an existing landing merge.
+
+Record final progress with df-note before df-close. Accepted and delivered tasks refuse progress notes.
+See df-close.md for the spec and retry workflow.
+"""
+import argparse
+from contextlib import ExitStack
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import df_common as df  # noqa: E402
+
+FULL_HASH = re.compile(r"[0-9a-f]{40}")
+GIT_HASH = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def packet_task(folder, name):
+    done = df.factory(folder, "packet", name)
+    if done.returncode:
+        sys.exit(f"packet failed:\n{done.stdout}{done.stderr}")
+    return json.loads(done.stdout)["task"]
+
+
+def record(folder, label, event, dry_run):
+    if dry_run:
+        print(f"[dry run] {label}: {json.dumps(event)[:300]}")
+        return
+    df.record(folder, label, event)
+
+
+def git_run(repo, *args):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    return subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args],
+                          capture_output=True, text=True, env=env)
+
+
+def git_output(repo, *args):
+    done = git_run(repo, *args)
+    if done.returncode:
+        raise ValueError(done.stderr.strip() or f"git {' '.join(args)} failed in {repo}")
+    return done.stdout.strip()
+
+
+def ancestor(repo, old, new):
+    done = git_run(repo, "merge-base", "--is-ancestor", "--", old, new)
+    if done.returncode not in (0, 1):
+        raise ValueError(done.stderr.strip() or f"cannot check ancestry of {old} and {new} in {repo}")
+    return done.returncode == 0
+
+
+def target_tip(delivery):
+    ref = "refs/heads/" + delivery["target_branch"]
+    destination = delivery["destination"]
+    done = git_run(destination, "show-ref", "--verify", "--hash", ref)
+    if done.returncode:
+        raise ValueError(f"cannot read {ref} in {destination}: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+def landing_commit(destination, sha, tip):
+    """Return the first-parent commit and parents at the point SHA became reachable."""
+    if not ancestor(destination, sha, tip):
+        return None
+    line = git_output(destination, "rev-list", "--first-parent", "--parents", tip)
+    for row in line.splitlines():
+        commit, *parents = row.split()
+        # A single-parent commit can only introduce itself.
+        if commit == sha or (len(parents) > 1 and not ancestor(destination, sha, parents[0])):
+            return commit, parents
+
+
+def close_base(delivery, sha, base):
+    """The base to pin: the destination's tip, or for a branch already merged an ancestor of both. Exits on a wrong one."""
+    if delivery["adapter"] != "git":
+        return base
+    destination = delivery["destination"]
+    tip = target_tip(delivery)
+    landing = landing_commit(destination, sha, tip)
+    if landing:  # After landing, the target history includes the candidate and cannot serve as its base.
+        base = base or delivery["expected_base"]
+        parents = landing[1]
+        before = parents[0] if parents else None
+        if base == sha or not (before and ancestor(destination, base, sha) and ancestor(destination, base, before)):
+            sys.exit(f"--base {base[:8]} must be an ancestor of {sha[:8]} and of what {delivery['target_branch']} held "
+                     f"when {sha[:8]} landed ({(before or 'unknown')[:8]}): a commit only the branch has cannot be a base")
+        return base
+    base = base or tip
+    if base != tip:
+        sys.exit(f"--base {base[:8]} is not the tip of {delivery['target_branch']} ({tip[:8]}); omit it to use the tip")
+    if not ancestor(destination, base, sha):
+        sys.exit(f"{sha[:8]} does not contain {base[:8]}: merge {delivery['target_branch']} into the task branch first")
+    return base
+
+
+def reconcile(folder, name, task, dry_run, verified_merge=None):
+    """Use a journaled approval and ask the factory to verify an existing merge."""
+    status = task["status"]
+    delivery = task.get("delivery_record")
+    if status == "accepted":
+        approval = task["attempts"][-1]["approval"]
+        delivery = {**approval["delivery"], "identity": approval["identity"]}
+    elif status not in ("blocked", "delivering", "delivered") or not delivery:
+        sys.exit(f"{name}: status {status}; reconciliation requires an approved Git delivery")
+
+    if delivery["adapter"] != "git":
+        print(f"{name}: status {status}; next: use factory deliver {name} for this file delivery")
+        return
+
+    branch, sha = delivery["target_branch"], delivery["identity"]
+    retry = f"df-close {name} --reconcile"
+    if status == "delivered":
+        merge = task["receipt"]["promoted_identity"]
+    elif verified_merge is not None:
+        merge = verified_merge
+    else:
+        if not GIT_HASH.fullmatch(sha):
+            sys.exit(f"{name}: approved candidate for {branch} must be a full Git commit hash")
+        tip = target_tip(delivery)
+        landing = landing_commit(delivery["destination"], sha, tip)
+        if landing is None:
+            print(f"{name}: status {status}; next: merge {sha} into {branch} with --no-ff, then run {retry}")
+            return
+        merge, parents = landing
+        if merge == sha or len(parents) < 2:
+            print(f"{name}: status {status}; {sha} is already in {branch} without an introducing merge. "
+                  f"Next: inspect {branch} history before reconciling delivery.")
+            return
+
+    if not GIT_HASH.fullmatch(merge):
+        sys.exit(f"{name}: expected a full Git merge hash for {branch}")
+    if dry_run:
+        print(f"[dry run] verify {branch} merge via factory deliver {name} --integration-merge {merge}")
+        return
+    done = df.factory(folder, "deliver", name, "--integration-merge", merge)
+    if done.returncode:
+        sys.exit(f"{name}: verification failed for {branch} merge {merge}. "
+                 f"Run {retry} after resolving the factory error.\n{done.stdout}{done.stderr}")
+    receipt = json.loads(done.stdout)
+    if not (receipt.get("verified") is True and receipt.get("status") == "delivered"
+            and receipt.get("identity") == sha and receipt.get("promoted_identity") == merge):
+        sys.exit(f"{name}: factory returned no verified receipt for {branch} merge {merge}")
+    print(f"{name}: verified delivery to {branch}")
+    print(done.stdout.rstrip())
+
+
+def evidence_for(spec, checks, sha, stamp):
+    given = spec.get("evidence", {})
+    missing, unknown = [c for c in checks if c not in given], [c for c in given if c not in checks]
+    if missing or unknown:
+        sys.exit(f"evidence must name exactly the manifest checks {checks}: missing {missing}, unknown {unknown}")
+    entries = []
+    for check in checks:
+        item = given[check]
+        entries.append({"check_id": check, "candidate_identity": sha, "method": item["method"],
+                        "result": item.get("result", "pass"), "reference": item["reference"],
+                        "source": item.get("source", spec["source"]), "timestamp": stamp})
+    return entries
+
+
+def main(locks):
+    description, help_reference = __doc__.strip().split("\n\n")
+    ap = argparse.ArgumentParser(description=description, epilog=help_reference)
+    ap.add_argument("name")
+    ap.add_argument("--spec", help="explicit review, approval and evidence JSON")
+    ap.add_argument("--sha", help="candidate's full commit hash")
+    ap.add_argument("--base", help="full base hash; defaults to the target tip before landing "
+                                   "and the pinned base after landing")
+    ap.add_argument("--reconcile", action="store_true", help="verify an existing Git landing using the journaled approval")
+    ap.add_argument("--verified-flow", metavar="MANIFEST",
+                    help="reconcile a terminal verified flow job using explicit standing delivery authority")
+    ap.add_argument("--approver", help="named approver for --verified-flow")
+    ap.add_argument("--authority", help="explicit standing delivery authority for --verified-flow")
+    ap.add_argument("--expected-run", type=Path, help=argparse.SUPPRESS)
+    ap.add_argument("--expected-task", help=argparse.SUPPRESS)
+    ap.add_argument("--expected-sequence", type=int, help=argparse.SUPPRESS)
+    ap.add_argument("--dry-run", action="store_true", help="preview the close events or the reconciliation command")
+    a = ap.parse_args()
+    flow_spec = None
+    proof = None
+    pins = (a.expected_run, a.expected_task, a.expected_sequence)
+    scoped = any(pin is not None for pin in pins)
+    if scoped and (None in pins or not a.verified_flow):
+        ap.error("expected run, task and sequence must be supplied together with --verified-flow")
+    if a.verified_flow:
+        if a.reconcile or a.spec or a.sha or a.base:
+            ap.error("--verified-flow cannot be combined with --reconcile, --spec, --sha or --base")
+        if not a.approver or not a.authority:
+            ap.error("--verified-flow requires --approver and --authority; flow admission is not delivery approval")
+        sys.path.insert(0, str(df.FACTORY))
+        from df_flow_reconcile import reconcile_spec
+        try:
+            proof = {} if scoped else None
+            sha, flow_spec, task_name = reconcile_spec(a.verified_flow, a.name, a.approver, a.authority,
+                                                       landing_commit, proof=proof)
+            if scoped:
+                if task_name != a.expected_task or df.run_folder(task_name).resolve() / "run" != a.expected_run:
+                    raise ValueError("verified-flow task differs from the scoped retirement assignment")
+                from df_retire import guard_verified_close
+                guard_verified_close(df.GAME, proof, pins, sha, locks)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+            sys.exit(f"{a.name}: verified-flow reconciliation refused: {error}")
+        a.sha = sha
+        if flow_spec:
+            a.base = flow_spec["landing_base"]
+        a.name = task_name
+        if flow_spec is None:
+            folder = df.run_folder(a.name)
+            reconcile(folder, a.name, packet_task(folder, a.name), a.dry_run, proof["landing"] if proof else None)
+            return
+    elif a.approver or a.authority:
+        ap.error("--approver and --authority are only valid with --verified-flow")
+    if a.reconcile:
+        if any(value is not None for value in (a.spec, a.sha, a.base)):
+            ap.error("--reconcile uses the journaled approval and takes no --spec, --sha or --base")
+        folder = df.run_folder(a.name)
+        reconcile(folder, a.name, packet_task(folder, a.name), a.dry_run)
+        return
+    if (not flow_spec and not a.spec) or not a.sha:
+        ap.error("--spec and --sha are required to close")
+    if not FULL_HASH.fullmatch(a.sha) or (a.base and not FULL_HASH.fullmatch(a.base)):
+        ap.error("--sha and --base must be full 40-hex commit hashes")
+    spec = flow_spec if flow_spec is not None else json.loads(Path(a.spec).read_text())
+    for key in ("reviewer", "review_reference", "approver", "authority", "source"):
+        if not isinstance(spec.get(key), str) or not spec[key].strip():
+            sys.exit(f"the spec lacks '{key}'")
+    if not spec.get("evidence"):
+        sys.exit("the spec lacks 'evidence'")
+    folder = df.run_folder(a.name)
+    task = packet_task(folder, a.name)
+    attempt = task["current_attempt"]
+    if flow_spec and (task["status"] != "running" or attempt != f"{a.name}-attempt-1"):
+        sys.exit("verified-flow task changed during reconciliation")
+    base_event = {"task_id": a.name, "attempt_id": attempt}
+    round_record = df.review_round(
+        folder, a.name, attempt, spec.get("review_verdict", "accept"),
+        blocking=spec.get("review_blocking"), report=spec["review_reference"],
+        runtime=spec.get("review_runtime"), model=spec.get("review_model"),
+        reasoning_effort=spec.get("review_reasoning_effort"), launch_id=spec.get("review_launch_id"),
+        candidate_identity=a.sha, completed=True)
+    if round_record["verdict"] not in ("accept", "accept-with-nits"):
+        sys.exit("close requires an accepting review verdict")
+    if "blocking" in round_record and (type(round_record["blocking"]) is not int or round_record["blocking"] < 0):
+        sys.exit("review_blocking must be a nonnegative integer")
+    delivery = task["spec"]["delivery"]
+    base = a.base if scoped else close_base(delivery, a.sha, a.base)
+    checks = task["spec"]["checks"]
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    evidence = evidence_for(spec, checks, a.sha, stamp)  # refuses bad evidence before anything is recorded
+    events = []
+
+    def close_event(label, event):
+        if scoped and not a.dry_run:
+            events.append(event)
+        else:
+            record(folder, label, event, a.dry_run)
+
+    if base != delivery["expected_base"]:
+        reason = spec.get("rebase_reason") or f"{delivery.get('target_branch', 'destination')} moved to {base[:8]}"
+        close_event("rebase", {"type": "rebase", **base_event, "expected_base": base, "reason": reason})
+        if scoped or a.dry_run:
+            delivery = delivery | {"expected_base": base}
+        else:
+            delivery = packet_task(folder, a.name)["spec"]["delivery"]
+    close_event("candidate", {"type": "candidate", **base_event, "identity": a.sha, "evidence": evidence})
+    delivery = {k: v for k, v in delivery.items() if k != "paths"}
+    close_event("review", {"type": "review", **base_event, "identity": a.sha, "delivery": delivery,
+                              "reviewer": spec["reviewer"], "decision": "accept",
+                              "checks": {c: "pass" for c in checks}, "reference": spec["review_reference"],
+                              "review_round": round_record})
+    close_event("approve", {"type": "approve", **base_event, "identity": a.sha, "delivery": delivery,
+                               "approver": spec["approver"], "authority": spec["authority"]})
+    if events:
+        from dark_factory.state import RunStore
+        RunStore(a.expected_run).record_verified_close(events, a.expected_sequence)
+    if not a.dry_run:
+        reconcile(folder, a.name, packet_task(folder, a.name), False, proof["landing"] if proof else None)
+
+
+if __name__ == "__main__":
+    try:
+        with ExitStack() as locks:
+            main(locks)
+    except (OSError, ValueError) as error:
+        sys.exit(f"df-close: {error}")

@@ -1,0 +1,26 @@
+.ratings-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin: .7rem 0; }
+.ratings-controls select, .ratings-controls button {
+  font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+  border-radius: .35rem; padding: .35rem .55rem; max-width: 100%;
+}
+.ratings-scroll { overflow-x: auto; margin-top: .55rem; }
+.ratings-table { width: 100%; border-collapse: collapse; font-size: .84rem; table-layout: fixed; min-width: 38rem; }
+.ratings-table th, .ratings-table td {
+  padding: .55rem; text-align: left; vertical-align: top; border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.ratings-table th:first-child { width: 31%; }
+.ratings-table th { color: var(--muted); font-weight: 650; }
+.rating-summary { cursor: pointer; }
+.rating-summary:hover { background: var(--page); }
+.rating-entity {
+  text-align: left; padding: .25rem .4rem; background: var(--page); border: 1px solid var(--line);
+  border-radius: .35rem; font-weight: 650; overflow-wrap: anywhere; max-width: 100%;
+}
+.rating-entity[aria-expanded="true"], .rating-entity:hover { background: var(--green); border-color: var(--accent); }
+.rating-task-list, .rating-choices { padding-left: 1.2rem; margin: .35rem 0; overflow-wrap: anywhere; }
+.rating-task-list a { color: var(--accent); }
+.worker-rating-detail h4 { margin: .65rem 0 .25rem; font-size: .85rem; color: var(--muted); }
+.rating-event { border-top: 1px solid var(--line); padding: .5rem 0; overflow-wrap: anywhere; font-size: .84rem; }
+.rating-event .fields { margin-top: .35rem; }
+.rating-choices { color: var(--muted); font-size: .82rem; }

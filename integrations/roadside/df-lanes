@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Prepare separate agent integration worktrees and df-flow manifests."""
+import argparse
+from dataclasses import dataclass
+from fractions import Fraction
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+
+import df_flow as flow  # noqa: E402
+from df_resources import NUMERIC_RESOURCES, _numbers  # noqa: E402
+from dark_factory.promotion import GIT_OBJECT_ID, _git, _git_layout  # noqa: E402
+from dark_factory.work_queue import sync_directory  # noqa: E402
+
+
+@dataclass
+class Lane:
+    name: str
+    branch: str
+    checkout: Path
+    manifest: Path
+    needs_checkout: bool
+    settings: dict | None
+
+
+def ceilings(manifest):
+    resources = manifest.get("resources", {})
+    _numbers(resources, "resources")
+    flow.require(resources.keys() <= set(NUMERIC_RESOURCES), "resources contains an unknown ceiling")
+    return {key: Fraction(value) for key, value in resources.items()}
+
+
+def budget_lanes(project, lanes):
+    """Keep existing allocations and divide the remaining budget among new manifests."""
+    limits = project.get("line_limits", {})
+    flow.require(isinstance(limits, dict) and all(flow.printable(key) and type(value) is int and value > 0
+                                                  for key, value in limits.items()),
+                 "line_limits must map lines to positive integers")
+    resources = ceilings(project)
+    cap = project["cap"]
+    new = []
+    for lane in lanes:
+        if lane.settings is None:
+            new.append(lane)
+            continue
+        cap -= lane.settings["cap"]
+        limit = lane.settings["line_limits"][lane.name]
+        flow.require(lane.name not in limits or limit <= limits[lane.name],
+                     f"{lane.manifest}: line limit exceeds the project limit")
+        existing = ceilings(lane.settings)
+        flow.require(resources.keys() <= existing.keys(), f"{lane.manifest}: missing project resource ceilings")
+        for key in resources:
+            resources[key] -= existing[key]
+
+    flow.require(cap >= len(new), "existing lane caps leave insufficient project cap for the requested lanes")
+    flow.require(all(value >= 0 for value in resources.values()), "existing lanes exceed project resource ceilings")
+    if not new:
+        return
+    per_lane, extra = divmod(cap, len(new))
+    shares = {}
+    for key, remaining in resources.items():
+        exact = remaining / len(new)
+        share = float(exact)
+        # Rounding an equal share upward could allocate more than the total.
+        shares[key] = math.nextafter(share, 0) if share > exact else share
+    for index, lane in enumerate(new):
+        slots = per_lane + (index < extra)
+        lane.settings = {key: project[key] for key in ("phases", "max_attempts", "integration_batch_size")}
+        lane.settings.update(group=f"{project['group']}-{lane.name}", lane=lane.name,
+                             integration=str(lane.checkout), jobs=[], cap=slots, resources=shares,
+                             line_limits={lane.name: min(slots, limits.get(lane.name, slots))}, refill_at=None)
+
+
+def plan(source, root, count, base):
+    project = flow.read_manifest(source)
+    flow.require("lane" not in project, "use the shared project manifest to prepare lanes")
+    flow.require(1 <= count <= project["cap"], "count must be between 1 and the project cap")
+    integration = Path(project["integration"])
+    flow.integration_branch(project)
+    common = _git_layout(integration)[1]
+    flow.require(GIT_OBJECT_ID.fullmatch(base), "base must be a full Git commit SHA")
+    try:
+        commit = _git(integration, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}")
+    except ValueError as error:
+        raise ValueError(f"base {base} is not a commit in the project repository") from error
+    flow.require(commit == base, "base must be the full SHA of a project commit")
+
+    ancestor = next(path for path in (root, *root.parents) if os.path.lexists(path))
+    flow.require(ancestor.is_dir(), f"worktree root is blocked by {ancestor}")
+    records = _git(integration, "worktree", "list", "--porcelain", "-z").split("\0\0")
+    worktrees = []
+    for record in filter(None, records):
+        path, *fields = record.split("\0")
+        ref = next((field.removeprefix("branch ") for field in fields if field.startswith("branch ")), "")
+        worktrees.append((Path(path.removeprefix("worktree ")).resolve(), ref))
+    refs = set(_git(integration, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines())
+    protected = flow.protected_branches(integration)
+    project_paths = [common, *(Path(job["cwd"]) for job in project["jobs"])]
+
+    group = project["group"]
+    sibling = re.compile(rf"{re.escape(group)}-(agent[1-9][0-9]*)-flow\.json")
+    names = [f"agent{index}" for index in range(1, count + 1)]
+    for path in source.parent.iterdir():
+        match = sibling.fullmatch(path.name)
+        flow.require(not match or match[1] in names, f"lane manifest outside the requested count: {path}")
+
+    lanes = []
+    for name in names:
+        lane_group = f"{group}-{name}"
+        flow.require(len(lane_group) <= 128, f"lane group exceeds 128 characters: {lane_group}")
+        branch = f"integration-{name}"
+        ref = f"refs/heads/{branch}"
+        checkout = root / branch
+        manifest_path = source.with_name(f"{lane_group}-flow.json")
+        flow.require(branch not in protected, f"lane branch is a protected project branch: {branch}")
+        flow.require(flow.printable(str(checkout)) and not checkout.is_symlink(), f"invalid lane path: {checkout}")
+        flow.require(not any(flow.overlaps(checkout, path) for path in project_paths),
+                     f"lane path overlaps a project path: {checkout}")
+        present = os.path.lexists(checkout)
+        for path, _ in worktrees:
+            flow.require((present and checkout == path) or not flow.overlaps(checkout, path),
+                         f"lane path {checkout} overlaps registered worktree {path}")
+        bound = [path for path, branch_ref in worktrees if branch_ref == ref]
+        if present:
+            try:
+                same_repo = checkout.is_dir() and _git_layout(checkout)[1] == common
+            except ValueError as error:
+                raise ValueError(f"invalid lane checkout {checkout}: {error}") from error
+            flow.require(same_repo, f"lane checkout is not in the project repository: {checkout}")
+            flow.require(bound == [checkout], f"lane worktree {checkout} must be the sole checkout of {branch}")
+            flow.integration_branch({"integration": str(checkout), "lane": name})
+        else:
+            flow.require(not bound and not any(existing == ref or existing.startswith(f"{ref}/") for existing in refs),
+                         f"lane branch already exists at another path or conflicts: {branch}")
+
+        settings = None
+        if os.path.lexists(manifest_path):
+            flow.require(present and not manifest_path.is_symlink() and manifest_path.is_file(),
+                         f"lane manifest collides with an existing path: {manifest_path}")
+            settings = flow.read_manifest(manifest_path)
+            flow.require(settings.get("lane") == name and settings["group"] == lane_group
+                         and settings["integration"] == str(checkout),
+                         f"lane manifest must match {lane_group}, {name} and {checkout}: {manifest_path}")
+        elif present:
+            flow.require(_git(checkout, "rev-parse", "HEAD") == base,
+                         f"lane checkout without a manifest must be at base {base}: {checkout}")
+        lanes.append(Lane(name, branch, checkout, manifest_path, not present, settings))
+    reused = {lane.manifest for lane in lanes if lane.settings is not None}
+    budget_lanes(project, lanes)
+    return integration, lanes, reused
+
+
+def create_manifest(path, settings):
+    # Publish a complete file exclusively, including if another operator raced the preview.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(settings, handle, indent=2, allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.link(temporary, path)
+        finally:
+            temporary.unlink()
+    sync_directory(path.parent)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path, help="shared project flow manifest")
+    parser.add_argument("--count", type=int, required=True, help="number of agent lanes")
+    parser.add_argument("--base", required=True, help="verified full project commit SHA for new worktrees")
+    parser.add_argument("--worktree-root", type=Path, required=True, help="parent of integration-agentN worktrees")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="preview without writes (default)")
+    mode.add_argument("--apply", action="store_true", help="create missing worktrees and manifests")
+    args = parser.parse_args(argv)
+    try:
+        root = args.worktree_root.resolve()
+        integration, lanes, reused = plan(args.manifest.resolve(strict=True), root, args.count, args.base)
+        for lane in lanes:
+            if lane.manifest in reused:
+                action = "Reuse"
+            elif args.apply:
+                if lane.needs_checkout:
+                    root.mkdir(parents=True, exist_ok=True)
+                    flow.require(not os.path.lexists(lane.checkout), f"lane path appeared: {lane.checkout}")
+                    # Match the repository identity used during validation, regardless of inherited Git overrides.
+                    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+                    command = ["git", "worktree", "add", "-b", lane.branch, str(lane.checkout), args.base]
+                    result = subprocess.run(command, cwd=integration, env=env, text=True, capture_output=True)
+                    flow.require(result.returncode == 0, f"{shlex.join(command)}: {result.stderr.strip()}")
+                    flow.integration_branch(lane.settings)
+                    flow.require(_git_layout(lane.checkout)[1] == _git_layout(integration)[1]
+                                 and _git(lane.checkout, "rev-parse", "HEAD") == args.base,
+                                 f"created worktree does not match the project base: {lane.checkout}")
+                create_manifest(lane.manifest, lane.settings)
+                action = "Created"
+            else:
+                action = "Would create" if lane.needs_checkout else "Would add manifest for"
+            print(f"{action} {lane.branch} at {lane.checkout} with {lane.manifest} "
+                  f"(cap {lane.settings['cap']}, line limits {json.dumps(lane.settings['line_limits'])}, "
+                  f"resources {json.dumps(lane.settings.get('resources', {}))})")
+            controller = [str(flow.HERE / "df-flow"), str(lane.manifest)]
+            for flag in ("--dry-run", "--watch"):
+                print(f"  {shlex.join([*controller, flag])}")
+        print("Set DF_DOCS and DF_WT for the project before running df-flow.")
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"df-lanes: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Per-window level and band energies of a game-only WAV (`pwq walk --audio` writes `<job>/walk/game.wav`).
+
+    wav-bands FILE [FILE...] [--window 2] [--band NAME=LO-HI ...] [--active-rms 0.02] [--table]
+
+For each file: the median, over the windows that are active (RMS above --active-rms: the capture starts silent
+while the game loads), of every band's energy, and the median ratio of the first band over the others' base
+(the drone). `--table` also prints every window. Bands default to the Roadside mix: drone 20-300 Hz,
+mid 300-3000, insects 3700-6300 (the four insect voices sit at 3850/4400/5150/6050 Hz), air 7000-12000.
+
+Use it to compare two captures of the SAME place and hour (an A/B with the build before the change as the
+control), never two different places: birdsong and wind add to the mid and insect bands, so read a window with
+no chirp in the mid band as the clean one. Needs numpy (`/usr/bin/python3` has it).
+"""
+import argparse
+import statistics
+import sys
+import wave
+
+import numpy as np
+
+DEFAULT_BANDS = {"drone": (20, 300), "mid": (300, 3000), "insects": (3700, 6300), "air": (7000, 12000)}
+
+
+def load(path):
+    """The WAV as mono floats in -1..1 and its sample rate."""
+    with wave.open(path) as w:
+        frames, channels, rate, width = w.getnframes(), w.getnchannels(), w.getframerate(), w.getsampwidth()
+        raw = w.readframes(frames)
+    dtype = {2: np.int16, 4: np.int32}[width]
+    samples = np.frombuffer(raw, dtype=dtype).astype(np.float64)
+    return samples.reshape(-1, channels).mean(axis=1) / float(np.iinfo(dtype).max), rate
+
+
+def band_energies(window, rate, bands):
+    """RMS-equivalent spectral energy of `window` inside each (lo, hi) band."""
+    spectrum = np.abs(np.fft.rfft(window * np.hanning(len(window)))) ** 2
+    freqs = np.fft.rfftfreq(len(window), 1 / rate)
+    return {
+        name: float(np.sqrt(spectrum[(freqs >= lo) & (freqs < hi)].sum() / len(window) ** 2))
+        for name, (lo, hi) in bands.items()
+    }
+
+
+def windows(samples, rate, seconds):
+    """(start second, samples) for each whole window."""
+    size = int(seconds * rate)
+    for start in range(0, len(samples) - size + 1, size):
+        yield start / rate, samples[start:start + size]
+
+
+def analyse(path, seconds, bands, active_rms):
+    samples, rate = load(path)
+    rows = []
+    for start, chunk in windows(samples, rate, seconds):
+        rms = float(np.sqrt((chunk ** 2).mean()))
+        rows.append((start, rms, band_energies(chunk, rate, bands)))
+    return rows, [r for r in rows if r[1] > active_rms]
+
+
+def parse_bands(specs):
+    if not specs:
+        return DEFAULT_BANDS
+    bands = {}
+    for spec in specs:
+        name, _, span = spec.partition("=")
+        lo, _, hi = span.partition("-")
+        bands[name] = (float(lo), float(hi))
+    return bands
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("files", nargs="+")
+    parser.add_argument("--window", type=float, default=2.0, help="window length in seconds")
+    parser.add_argument("--band", action="append", help="NAME=LO-HI in Hz (repeat); replaces the defaults")
+    parser.add_argument("--active-rms", type=float, default=0.02, help="windows quieter than this are skipped")
+    parser.add_argument("--table", action="store_true", help="print every window")
+    args = parser.parse_args()
+    bands = parse_bands(args.band)
+    first = next(iter(bands))
+    for path in args.files:
+        rows, active = analyse(path, args.window, bands, args.active_rms)
+        print(f"{path}: {len(rows)} windows of {args.window:g} s, {len(active)} active")
+        if args.table:
+            for start, rms, energy in rows:
+                print(f"  {start:5.1f} rms {rms:.4f} " + " ".join(f"{n} {e:.5f}" for n, e in energy.items()))
+        if not active:
+            continue
+        medians = {n: statistics.median(r[2][n] for r in active) for n in bands}
+        print("  median over active windows: " + " ".join(f"{n} {m:.5f}" for n, m in medians.items()))
+        if medians[first] > 0:
+            print("  band / " + first + ": " + " ".join(f"{n} {medians[n] / medians[first]:.3f}" for n in bands if n != first))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

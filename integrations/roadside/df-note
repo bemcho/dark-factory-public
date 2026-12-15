@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Write one factual progress line into a Dark Factory run's journal.
+
+    df-note NAME MESSAGE [--attempt N] [--pid N --runtime R] [--backfill]
+            [--verdict V [--candidate-identity COMMIT] [--kind TAG]]
+
+NAME is the task id df-stream gave the run (branch, worktree directory and run folder
+suffix). The event is a `progress` on attempt `NAME-attempt-N` (default 1), saved as the
+next numbered file in the run folder's `handoffs/` and recorded with the factory's
+`record`. Use it for what the board cannot see by itself: a worker dispatched (which
+runtime, which model, which brief), a fix round, a check, gate or walk job and its
+result, an independent review (reviewer, model, verdict, report path). The journal is
+the user's view of the work: keep it current as the work happens (see the dark-factory
+skill, "The journal must show the real work"). `--pid`/`--runtime` put the worker's process on the
+event (`process`), which lets the factory's `watch` tell a dead worker from a slow one.
+A review round naming a commit that was never submitted as a `candidate` rates one plan
+sub-task of the delivery unit (bound to the nearest preceding worker launch of the attempt);
+`--kind` tags the round for per-kind ratings. `--backfill` marks a note written after the
+fact: it does not make the history opaque, but its round is never rated.
+"""
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import df_common as df  # noqa: E402
+
+
+def slug(message):
+    return "-".join(re.findall(r"[a-z0-9]+", message.lower())[:4]) or "note"
+
+
+def note_folder(name):
+    if "DF_DOCS" in os.environ:
+        return df.run_folder(name)
+
+    sys.path.insert(0, str(df.FACTORY.resolve()))
+    from dark_factory.registry import RunRegistry, read_run, run_identity
+
+    registry = RunRegistry()
+    location = registry.path
+    projects, matches = set(), {}
+    try:
+        for record in registry.records():
+            location = registry.path
+            run = Path(record["path"])
+            project = (record.get("project_group") or {}).get("id") or record.get("project_id") or "unknown project"
+            projects.add(project)
+            folder = run.parent
+            dated_name = re.fullmatch(r"\d{4}-\d{2}-\d{2}-(.+)-factory", folder.name)
+            if run.name != "run" or dated_name is None or dated_name[1] != name:
+                continue
+            location = f"{project} at {folder}"
+            if not run.is_absolute() or run_identity(run) != record.get("id"):
+                raise ValueError("Invalid registered run path")
+            if name in read_run(run)["tasks"]:
+                matches[folder] = project
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        sys.exit(f"df-note: cannot look up {name!r} in {location}: {error}. "
+                 "Set DF_DOCS to the intended project's reviews directory.")
+
+    if len(matches) == 1:
+        folder, project = next(iter(matches.items()))
+        if (folder / "handoffs").is_dir():
+            return folder
+        sys.exit(f"df-note: no handoffs directory for {name!r} in {project} at {folder}")
+    if matches:
+        candidates = ", ".join(f"{project} ({folder})" for folder, project in sorted(matches.items()))
+        sys.exit(f"df-note: ambiguous registered run for {name!r}: {candidates}. "
+                 "Set DF_DOCS to the intended project's reviews directory.")
+    known = ", ".join(sorted(projects)) or "none"
+    sys.exit(f"df-note: no registered run for {name!r} in {registry.path} (registered projects: {known}). "
+             "Confirm the run has started or set DF_DOCS to the intended project's reviews directory.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 epilog="Run df-note before df-close. Accepted and delivered tasks refuse progress notes.")
+    ap.add_argument("name")
+    ap.add_argument("message")
+    ap.add_argument("--attempt", type=int, default=1)
+    ap.add_argument("--pid", type=int, help="the worker's local process id")
+    ap.add_argument("--runtime", help="pi, codex, ... (with --pid)")
+    ap.add_argument("--verdict", choices=("accept", "accept-with-nits", "reject"))
+    ap.add_argument("--blocking", type=int)
+    ap.add_argument("--report")
+    ap.add_argument("--model")
+    ap.add_argument("--effort", "--reasoning-effort", dest="effort")
+    ap.add_argument("--launch-id")
+    ap.add_argument("--candidate-identity")
+    ap.add_argument("--kind", help="task tag this review round counts under (with --verdict)")
+    ap.add_argument("--backfill", action="store_true", help="the note records earlier work after the fact")
+    a = ap.parse_args()
+    if not a.message.strip():
+        ap.error("the message must say something")
+    event = {"type": "progress", "task_id": a.name,
+             "attempt_id": f"{a.name}-attempt-{a.attempt}", "message": a.message.strip()}
+    if a.backfill:
+        event["backfill"] = True
+    if a.pid:
+        event["process"] = {"pid": a.pid, **({"runtime": a.runtime} if a.runtime else {})}
+    folder = note_folder(a.name)
+    if a.verdict:
+        event["review_round"] = df.review_round(
+            folder, a.name, event["attempt_id"], a.verdict, blocking=a.blocking,
+            report=a.report, runtime=a.runtime, model=a.model, reasoning_effort=a.effort,
+            launch_id=a.launch_id, candidate_identity=a.candidate_identity, kind=a.kind)
+    elif any(value is not None for value in (a.blocking, a.report, a.model, a.effort, a.launch_id, a.candidate_identity, a.kind)):
+        ap.error("review metadata requires --verdict")
+    df.record(folder, slug(a.message), event)
+
+
+if __name__ == "__main__":
+    main()

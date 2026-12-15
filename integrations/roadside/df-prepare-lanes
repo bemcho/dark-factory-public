@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Prepare private pwq homes for explicitly selected check lanes."""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+from string import ascii_lowercase
+import sys
+
+from df_stage import LANE_DIRECTORY, lock_exists, queue_home, validate_lane
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from dark_factory.queue_lanes import CHECKS_ONLY_MARKER
+
+
+def ensure_private_file(directory, path):
+    try:
+        fd = os.open(path.name, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY,
+                     0o600, dir_fd=directory)
+    except FileExistsError:
+        if not lock_exists(directory, path):
+            raise
+    else:
+        os.close(fd)
+
+
+def prepare_lane(parent, path, checks_only):
+    try:
+        os.mkdir(path.name, 0o700, dir_fd=parent)
+    except FileExistsError:
+        pass
+    directory = os.open(path.name, LANE_DIRECTORY, dir_fd=parent)
+    try:
+        missing_locks = validate_lane(directory, path)
+        if checks_only:
+            # Reserve the home before publishing locks that make it discoverable.
+            ensure_private_file(directory, path / CHECKS_ONLY_MARKER)
+        for lock in missing_locks:
+            ensure_private_file(directory, lock)
+    finally:
+        os.close(directory)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checks-only", action="store_true",
+                        help="reserve these homes against automatic parallel_builds spillover")
+    parser.add_argument("lanes", choices=tuple(ascii_lowercase[1:]), nargs="+", metavar="LANE",
+                        help="lane letters b-z to initialize alongside ROADSIDE_QUEUE_HOME")
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        home = queue_home()
+        home.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        parent = os.open(home.parent, LANE_DIRECTORY)
+        try:
+            if args.checks_only:
+                # pwq uses the same parent inode to serialize spillover and receipt creation.
+                fcntl.flock(parent, fcntl.LOCK_EX)
+            for lane in dict.fromkeys(args.lanes):
+                path = home.with_name(f"roadside-queue-{lane}")
+                prepare_lane(parent, path, args.checks_only)
+                print(path)
+        finally:
+            os.close(parent)
+    except (OSError, ValueError, RuntimeError) as error:
+        parser.exit(1, f"df-prepare-lanes: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

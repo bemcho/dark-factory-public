@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Package the committed Dark Factory tree without reading host-specific extras."""
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def git(repo, *args, text=True):
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=text)
+
+
+def check_feature_index(revision, skill):
+    """Check all public commands exposed by the committed CLI and kit."""
+    index = skill.split("## Feature index", 1)[-1].split("## Locate and run", 1)[0]
+    required = set()
+    for path in ("dark_factory", "queue/pwq"):
+        command = ["-m", path] if path == "dark_factory" else [path]
+        help_text = subprocess.check_output([sys.executable, "-B", *command, "--help"], cwd=REPO, text=True)
+        choices = re.search(r"\{([a-z_,0-9-]+)\}", help_text)
+        if not choices:
+            sys.exit(f"Could not inspect {path} commands for skill coverage")
+        required.update(name for name in choices[1].split(",") if not name.startswith("_"))
+    for entry in git(REPO, "ls-tree", revision, "integrations/roadside/").splitlines():
+        if entry.startswith("100755 ") and not entry.endswith(".py"):
+            required.add(Path(entry.split("\t", 1)[1]).name)
+    missing = sorted(name for name in required if f"`{name}`" not in index)
+    if missing:
+        sys.exit(f"Update the dark-factory skill feature index before packaging: {missing}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", nargs="?", type=Path, default=REPO.parent / "dark-factory.zip")
+    parser.add_argument("--core-only", action="store_true", help="omit the agent skills")
+    args = parser.parse_args()
+    revision = git(REPO, "rev-parse", "HEAD").strip()
+    paths = ["."]
+    if args.core_only:
+        paths.append(":(exclude)skills")
+    else:
+        skill = git(REPO, "show", f"{revision}:skills/dark-factory/SKILL.md")
+        check_feature_index(revision, skill)
+    output = args.output.resolve()
+    git(REPO, "archive", "--format=zip", "--prefix=dark-factory/", f"--output={output}",
+        revision, "--", *paths)
+    print(f"{output} ({output.stat().st_size // 1024} KiB)")
+
+
+if __name__ == "__main__":
+    main()

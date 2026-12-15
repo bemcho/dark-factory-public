@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Release an unstarted worker handoff blocked by an ambiguous Git merge base."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+
+import df_flow as flow  # noqa: E402
+import df_actions as actions  # noqa: E402
+from df_recovery import approved_job  # noqa: E402
+from df_stage import staging_lock  # noqa: E402
+from dark_factory.promotion import _git, _git_layout, _require_quiet  # noqa: E402
+from dark_factory.registry import read_run  # noqa: E402
+from dark_factory.state import GIT_COMMIT_ID, launch_observation, require  # noqa: E402
+
+REPORT_NAMES = tuple(map(re.compile, (
+    r"launch-(.+)-(?:attempt[0-9]+|api-fallback)(?:-.*)?",
+    r"flow-repair-(.+)-attempt[0-9]+\.md",
+    r"(.+)-review\.md",
+)))
+PROC = Path("/proc")
+JOURNAL_ID = re.compile(r"[0-9a-f]{32}")
+CONTROLLER_PROOF_VERSION = 1  # Captured after checking the controller's absolute evidence roots.
+DEPENDENCY_WAIT = re.compile(rf"Wait {flow.NAME.pattern} \(awaiting verified dependencies: "
+                             rf"{flow.NAME.pattern}(?:, {flow.NAME.pattern})*\)")
+DELAYED_TIMEOUT = "controller journal timeout does not match the saved handoff timestamp"
+
+
+def first_handoff_timeout(record):
+    return (record.get("phase") == "blocked" and record.get("attempt") == 1
+            and record.get("reason") == actions.HANDOFF_TIMEOUT_REASON
+            and record.get("uncertain_dispatch") is True)
+
+
+def recovery_job(manifest, state, name):
+    record = state["jobs"].get(name, {})
+    require(first_handoff_timeout(record), "job must be an uncertain first-attempt worker handoff timeout")
+    require(record.keys() - {"handoff_transition_id"} == {"phase", "attempt", "reason", "uncertain_dispatch",
+                                                         "revision", "run_name", "updated", "spec"},
+            "job has additional or missing handoff evidence")
+    if "handoff_transition_id" in record:
+        transition_id = record["handoff_transition_id"]
+        require(isinstance(transition_id, str) and JOURNAL_ID.fullmatch(transition_id),
+                "invalid saved handoff transition ID")
+    require(name != state.get("stage_owner") and name not in state.get("stage_batch", {}).get("members", []),
+            "job belongs to the integration stage")
+    job = approved_job(manifest, state, name, record)
+    require(isinstance(record["run_name"], str) and flow.NAME.fullmatch(record["run_name"])
+            and record["run_name"] == (job.get("run_name") or name),
+            "run name does not match the saved first handoff")
+    require(GIT_COMMIT_ID.fullmatch(record["revision"]), "handoff requires a pinned source revision")
+    lease = state.get("leases", {}).get(name)
+    expected = {key: job[key] for key in flow.LEASE_FIELDS if key in job}
+    require(isinstance(lease, dict) and {key: value for key, value in lease.items() if key != "path_base"} == expected,
+            "job does not have its original resource lease")
+    if "path_base" in lease:
+        require(isinstance(lease["path_base"], str) and Path(lease["path_base"]).is_absolute(),
+                "job has an invalid lease path base")
+    return job, record, lease
+
+
+def require_no_in_flight(state):
+    for name, record in state["jobs"].items():
+        require("in_flight" not in record and record["phase"] not in flow.POLL | {"verify"}
+                and not record["reason"].startswith("interrupted during "), f"{name}: flow has a job in flight")
+        # Two pre-journal timeouts can coexist. Only the selected lease is released.
+        require(record.get("uncertain_dispatch", False) is False or first_handoff_timeout(record),
+                f"{name}: flow has another uncertain operation")
+
+
+def evidence_directory(path):
+    require(path.is_dir(), f"evidence directory is unavailable: {path}")
+    return path.resolve(strict=True)
+
+
+def evidence_roots(source):
+    require(all(os.environ.get(key, "").strip() for key in ("DF_DOCS", "DF_WT")),
+            "set the original flow's DF_DOCS and DF_WT")
+    wt = evidence_directory(Path(os.environ["DF_WT"]))
+    require(wt == source.parent, "DF_WT does not match the saved job checkout parent")
+    docs = evidence_directory(Path(os.environ["DF_DOCS"]))
+    return docs, evidence_directory(wt / "reports")
+
+
+def recovery_state(path, manifest):
+    require(path.is_file() and path.resolve() == path, "existing canonical flow state is required")
+    state = flow.load_state(path, manifest["group"])
+    require(state.get("integration") == manifest["integration"], "integration checkout differs from saved flow")
+    return state
+
+
+def json_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def proof_binding(path, manifest_path, manifest, name, record, wt, docs, reports):
+    return dict(version=CONTROLLER_PROOF_VERSION, job=name, attempt=record["attempt"],
+                group=manifest["group"], state=str(path), manifest=str(manifest_path),
+                manifest_sha256=json_digest(manifest), record_sha256=json_digest(record),
+                wt=str(wt), docs=str(docs), reports=str(reports))
+
+
+def controller_start(proc):
+    fields = (proc / "stat").read_text().rpartition(") ")[2].split()
+    require(len(fields) > 19 and fields[0] not in {"Z", "X"} and fields[19].isdigit(),
+            "controller process is no longer running")
+    return fields[19]
+
+
+def controller_invocation(proc, binding):
+    keys = {b"DF_DOCS", b"DF_WT", b"DF_ESCALATION_HOOK", b"HOME", b"XDG_STATE_HOME", b"INVOCATION_ID"}
+    env = {}
+    for item in (proc / "environ").read_bytes().split(b"\0"):
+        key, _, value = item.partition(b"=")
+        if key in keys:
+            env[os.fsdecode(key)] = os.fsdecode(value)
+    for key, field in (("DF_DOCS", "docs"), ("DF_WT", "wt")):
+        root = Path(env.get(key, ""))
+        require(root.is_absolute(), f"controller {key} must be an absolute path")
+        require(root.resolve(strict=True) == Path(binding[field]),
+                f"controller {key} does not match the supplied root")
+    cwd = (proc / "cwd").resolve(strict=True)
+    state_home = env.get("XDG_STATE_HOME") or Path(env.get("HOME") or Path.home()) / ".local/state"
+    state_root = (cwd / state_home / "dark-factory").resolve()
+    require(state_root == Path(binding["state"]).parents[2], "controller state directory does not match")
+
+    args = os.fsdecode((proc / "cmdline").read_bytes()).rstrip("\0").split("\0")
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(args[0]).name):
+        args = args[2:] if args[1:2] == ["-B"] else args[1:]
+    script = Path(args[0]).name if args else ""
+    # df-supervise replaces itself with df-flow MANIFEST --watch and sets its escalation hook.
+    supervisor_watcher = (script == "df-flow" and args[2:] == ["--watch"]
+                          and os.path.isabs(env.get("DF_ESCALATION_HOOK", "")))
+    require(len(args) >= 2 and (script == "df-supervise" or supervisor_watcher),
+            "PID is not running df-supervise or its df-flow watcher")
+    require((cwd / args[1]).resolve() == Path(binding["manifest"]), "controller manifest does not match")
+    return env.get("INVOCATION_ID", "")
+
+
+def journal_entry(event):
+    cursor, timestamp = event.get("__CURSOR"), event.get("__REALTIME_TIMESTAMP")
+    require(isinstance(cursor, str) and cursor and isinstance(timestamp, str) and timestamp.isascii()
+            and timestamp.isdecimal(), "controller journal entry lacks a cursor or timestamp")
+    return dict(cursor=cursor, timestamp_us=int(timestamp), message=event["MESSAGE"])
+
+
+def legacy_escalation(manifest, state, name, record):
+    escalation = state.get("escalation")
+    request = escalation.get("request") if isinstance(escalation, dict) else None
+    error = f"{DELAYED_TIMEOUT} and lacks an exact saved escalation for the sole blocker"
+    require(isinstance(request, dict), error)
+    request_id, created = request.get("id"), request.get("created")
+    fingerprint = flow.escalation_fingerprint(record)
+    require(isinstance(request_id, str) and JOURNAL_ID.fullmatch(request_id)
+            and type(created) is int and type(record["updated"]) is int and created > record["updated"]
+            and request.get("status") == "delivered" and type(request.get("count")) is int and request["count"] == 1
+            and escalation.get("covered") == {name: fingerprint}
+            and flow.current_blockers(state, manifest).keys() == {name}, error)
+    return dict(id=request_id, created=created, fingerprint=fingerprint)
+
+
+def legacy_tick(events, timeout, manifest, escalation):
+    notice_prefix = f"Supervisor escalation {escalation['id']} ("
+    notices = [index for index, event in enumerate(events) if event["MESSAGE"].startswith(notice_prefix)]
+    error = f"{DELAYED_TIMEOUT} and lacks an unambiguous delivered escalation in the same journal tick"
+    require(len(notices) == 1 and 0 < timeout < notices[0], error)
+    notice, = notices
+    tick = events[timeout - 1:notice + 1]
+    # Accept a retained summary, timeout, optional dependency waits and delivery in
+    # order. A gap containing another tick, action or diagnostic is ambiguous.
+    summary = rf"{re.escape(manifest['group'])}: [0-9]+ active, [0-9]+ pending writers, cap [0-9]+"
+    require(re.fullmatch(summary, tick[0]["MESSAGE"])
+            and tick[-1]["MESSAGE"] == f"{notice_prefix}delivered, 1 blockers)"
+            and all(DEPENDENCY_WAIT.fullmatch(event["MESSAGE"]) for event in tick[2:-1])
+            and all(event.get("_STREAM_ID") == tick[1].get("_STREAM_ID") for event in tick), error)
+    entries = [journal_entry(event) for event in tick]
+    times = [entry["timestamp_us"] for entry in entries]
+    require(len({entry["cursor"] for entry in entries}) == len(entries)
+            and times == sorted(times) and escalation["created"] <= times[0] // 1_000_000, error)
+    return entries
+
+
+def journal_handoff(pid, boot, invocation, manifest, state, name, record):
+    require(type(pid) is int and pid > 0, "controller proof requires a positive PID")
+    require(all(isinstance(value, str) and JOURNAL_ID.fullmatch(value) for value in (boot, invocation)),
+            "controller proof requires a journal boot and systemd invocation ID")
+    result = subprocess.run(["journalctl", "--user", f"_PID={pid}", "-o", "json", "--no-pager"],
+                            check=True, capture_output=True, text=True, timeout=15)
+    working = f"{name} advanced to working"
+    blocked = f"{name} advanced to blocked ({record['reason']})"
+    transition_id = record.get("handoff_transition_id")
+    suffix = f"{flow.HANDOFF_TRANSITION_TAG}{transition_id}]" if transition_id else ""
+    events = []
+    for line in result.stdout.splitlines():
+        event = json.loads(line, object_pairs_hook=flow.json_object)
+        require(isinstance(event, dict), "invalid controller journal entry")
+        if (event.get("_PID") == str(pid) and event.get("_BOOT_ID") == boot
+                and event.get("_SYSTEMD_INVOCATION_ID") == invocation):
+            message = event.get("MESSAGE")
+            events.append(event if isinstance(message, str) else event | {"MESSAGE": ""})
+    transitions = [index for index, event in enumerate(events)
+                   if event["MESSAGE"] in (working, blocked)
+                   or event["MESSAGE"].startswith(blocked + flow.HANDOFF_TRANSITION_TAG)
+                   or (suffix and event["MESSAGE"].endswith(suffix))]
+    require([events[index]["MESSAGE"] for index in transitions] == [working, blocked + suffix],
+            "controller journal does not contain one unambiguous working-to-timeout transition")
+    start_index, timeout_index = transitions
+    start, end = (journal_entry(events[index]) for index in transitions)
+    printed_second = end["timestamp_us"] // 1_000_000
+    require(start["cursor"] != end["cursor"] and start["timestamp_us"] < end["timestamp_us"]
+            and printed_second >= record["updated"], DELAYED_TIMEOUT)
+    if transition_id or printed_second == record["updated"]:
+        return {"journal": [start, end]}
+
+    escalation = legacy_escalation(manifest, state, name, record)
+    tick = legacy_tick(events, timeout_index, manifest, escalation)
+    require(start_index < timeout_index - 1 and start["timestamp_us"] <= tick[0]["timestamp_us"]
+            and start["cursor"] not in {entry["cursor"] for entry in tick},
+            "controller journal working entry must precede the delayed timeout tick")
+    return {"journal": [start, *tick], "legacy_escalation": escalation}
+
+
+def capture_controller_proof(manifest_path, name, pid):
+    require(type(pid) is int and pid > 0, "controller proof requires a positive PID")
+    manifest_path = manifest_path.resolve(strict=True)
+    manifest = flow.read_manifest(manifest_path)
+    path = flow.RunRegistry().root / "flows" / manifest["group"] / "state.json"
+    state = recovery_state(path, manifest)
+    job, record, _ = recovery_job(manifest, state, name)
+    wt = Path(job["cwd"]).parent
+    docs, reports = evidence_roots(Path(job["cwd"]))
+    binding = proof_binding(path, manifest_path, manifest, name, record, wt, docs, reports)
+
+    proc = PROC / str(pid)
+    start = controller_start(proc)
+    invocation = controller_invocation(proc, binding)
+    boot = (PROC / "sys/kernel/random/boot_id").read_text().strip().replace("-", "")
+    evidence = journal_handoff(pid, boot, invocation, manifest, state, name, record)
+    saved = recovery_state(path, manifest)
+    require(flow.read_manifest(manifest_path) == manifest
+            and saved["jobs"].get(name) == record
+            and evidence_roots(Path(job["cwd"])) == (docs, reports),
+            "selected handoff or evidence roots changed during proof capture")
+    if "legacy_escalation" in evidence:
+        require(legacy_escalation(manifest, saved, name, record) == evidence["legacy_escalation"],
+                "saved escalation changed during proof capture")
+    require(controller_start(proc) == start, "controller process changed during proof capture")
+    return dict(binding=binding, pid=pid, boot_id=boot, invocation_id=invocation) | evidence
+
+
+def validate_controller_proof(proof, binding, manifest, state, record):
+    identity = {"binding", "pid", "boot_id", "invocation_id"}
+    require(isinstance(proof, dict) and proof.keys() - {"legacy_escalation"} == identity | {"journal"}
+            and json_digest(proof["binding"]) == json_digest(binding),
+            "controller proof does not match the required format, selected job, manifest, "
+            "saved record or evidence roots")
+    evidence = journal_handoff(proof["pid"], proof["boot_id"], proof["invocation_id"],
+                               manifest, state, binding["job"], record)
+    captured = {key: value for key, value in proof.items() if key not in identity}
+    require(json_digest(captured) == json_digest(evidence),
+            "controller proof does not match the retained journal entries or saved escalation evidence")
+
+
+def sibling_evidence(records, docs, reports, state, name):
+    group = state["group"]
+    siblings = {}
+    for other, record in state["jobs"].items():
+        run_name, spec = record.get("run_name"), record.get("spec")
+        if (other != name and record["attempt"] > 0 and isinstance(run_name, str)
+                and flow.NAME.fullmatch(run_name) and isinstance(spec, dict) and spec.get("cwd")):
+            project_id = f"{group}-{run_name}"
+            require(project_id not in siblings, f"ambiguous sibling run identity: {project_id}")
+            siblings[project_id] = (run_name, spec)
+
+    evidence = []
+    for entry in records:
+        project_id = entry["project_id"]
+        if project_id not in siblings:
+            continue
+        run_name, spec = siblings[project_id]
+        workspace = spec["cwd"]
+        run = Path(entry["path"])
+        require(run.parent.parent == docs, f"DF_DOCS does not match the registered sibling run: {run}")
+        require(run.name == "run" and re.fullmatch(rf"\d{{4}}-\d{{2}}-\d{{2}}-{re.escape(run_name)}-factory",
+                                                  run.parent.name),
+                f"invalid sibling run path: {run}")
+        journal = read_run(run)
+        project, tasks = journal["project"], journal["tasks"]
+        require(project["id"] == project_id and project["outcome"] == spec.get("outcome")
+                and (project.get("project_group") or {}).get("id") == group
+                and tasks.keys() == {run_name}, f"journal does not match the registered sibling run: {run}")
+        task = tasks[run_name]["spec"]
+        delivery = task["delivery"]
+        require(task["workspace"] == workspace and delivery.get("source") == workspace
+                and delivery.get("adapter") == "git" and delivery.get("destination") == state["integration"]
+                and delivery.get("target_branch") == state["target"],
+                f"journal does not match the saved sibling checkout and integration target: {run}")
+
+        logs = set()
+        for event in journal["events"]:
+            launch = launch_observation(event)
+            if event["type"] != "progress" or launch.get("role") != "worker" or "log" not in launch:
+                continue
+            log = Path(launch["log"])
+            folder = REPORT_NAMES[0].fullmatch(log.parent.name)
+            require(log.parent.parent == reports and log.resolve() == log
+                    and folder and folder[1] == run_name and log.name in {"events.jsonl", "output.txt"},
+                    f"DF_WT reports directory does not match the sibling worker log: {log}")
+            if log.is_file():
+                logs.add(str(log))
+        if logs:
+            evidence.append(dict(journal=str(run / "events.json"), worker_logs=sorted(logs)))
+    require(evidence, "no registered sibling journal with an existing worker log matches this flow state")
+    return evidence
+
+
+@contextmanager
+def run_folder_lock(docs):
+    # Match the directory lock used by df-task when reserving a run name.
+    fd = os.open(docs, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def run_name_conflict(folder, name):
+    # df-task checks both directions because df-launch looks up names by suffix.
+    dated = re.fullmatch(r"\d{4}-\d{2}-\d{2}-(.+)-factory", folder)
+    return folder.endswith(f"-{name}-factory") or (dated and name.endswith(f"-{dated[1]}"))
+
+
+def validate_run_evidence(registry, docs, reports, state, job, name):
+    # Consider older dates, empty reservations, dangling links and recognizable retry artifacts.
+    group = state["group"]
+    names = {name, job["name"]}
+    retry = re.compile(rf"(?:{'|'.join(map(re.escape, sorted(names)))})-retry-[0-9]+")
+
+    def matches(task):
+        return task in names or retry.fullmatch(task)
+
+    def matches_folder(folder):
+        dated = re.fullmatch(r"\d{4}-\d{2}-\d{2}-(.+)-factory", folder)
+        return any(run_name_conflict(folder, item) for item in names) or (dated and matches(dated[1]))
+
+    for entry in docs.iterdir():
+        require(not matches_folder(entry.name), f"found run reservation or journal: {entry}")
+    for entry in reports.iterdir():
+        for pattern in REPORT_NAMES:
+            result = pattern.fullmatch(entry.name)
+            require(not (result and matches(result[1])), f"found launch report evidence: {entry}")
+    require(registry.path.is_file() and not registry.path.is_symlink(),
+            f"run registry is unavailable: {registry.path}")
+    records = registry.records()
+    for entry in records:
+        require(isinstance(entry, dict) and isinstance(entry.get("path"), str)
+                and Path(entry["path"]).is_absolute() and isinstance(entry.get("project_id"), str),
+                "invalid run registry evidence")
+        path = Path(entry["path"])
+        project = entry["project_id"]
+        require(not matches_folder(path.parent.name)
+                and not (project.startswith(f"{group}-") and matches(project.removeprefix(f"{group}-"))),
+                f"found registered run evidence: {path}")
+    siblings = sibling_evidence(records, docs, reports, state, job["name"])
+    for run in flow.group_runs(registry, docs, group):
+        require(not any(flow.occupied_slots(run)), "flow has an active launch or pending writer")
+        for task, entry in run["tasks"].items():
+            require(not matches(task) and Path(entry["spec"]["workspace"]).resolve() != Path(job["cwd"]),
+                    "found journal evidence for the job or its checkout")
+    return siblings
+
+
+def checkout_pins(source, integration, record, target):
+    _require_quiet(source, integration)
+    branch = _git(source, "branch", "--show-current")
+    require(branch and branch != target and _git(integration, "branch", "--show-current") == target,
+            "task or integration checkout branch changed")
+    require(_git(source, "rev-parse", "HEAD") == record["revision"], "task checkout moved from the saved handoff HEAD")
+    head = _git(integration, "rev-parse", "HEAD")
+    bases = actions.worker_merge_bases(source, target)
+    require(len(bases) > 1, "the current task and integration tips do not have multiple merge bases")
+    return branch, head, bases
+
+
+def recover(manifest_path, name, reason, *, confirmed_stopped, proof_path):
+    require(confirmed_stopped, "explicitly confirm that no launcher is active")
+    require(reason.strip(), "recovery reason must be nonempty")
+    require(proof_path is not None, "offline recovery requires --controller-proof")
+    proof = flow.read_json(proof_path)
+    manifest_path = manifest_path.resolve(strict=True)
+    group = flow.read_manifest(manifest_path)["group"]
+    registry = flow.RunRegistry()
+    root = registry.root / "flows"
+    path = root / group / "state.json"
+    with flow.controller_lock(registry, group), flow.flow_state_lock(root):
+        manifest = flow.read_manifest(manifest_path)
+        require(manifest["group"] == group, "manifest group changed while acquiring the locks")
+        state = recovery_state(path, manifest)
+        job, record, lease = recovery_job(manifest, state, name)
+        require_no_in_flight(state)
+        integration, source = Path(manifest["integration"]), Path(job["cwd"])
+        docs, reports = evidence_roots(source)
+        binding = proof_binding(path, manifest_path, manifest, name, record, source.parent, docs, reports)
+        validate_controller_proof(proof, binding, manifest, state, record)
+        with staging_lock(source, blocking=False), staging_lock(integration, blocking=False), run_folder_lock(docs):
+            target = flow.integration_branch(manifest)
+            require(target == state["target"], "integration branch differs from saved flow")
+            integration_git, common = _git_layout(integration)
+            destination_git, destination_common = _git_layout(Path(job["destination"]))
+            require(destination_common == common and destination_git in {common, integration_git},
+                    "the original destination does not identify this integration checkout")
+            run_name = record["run_name"]
+            siblings = validate_run_evidence(registry, docs, reports, state, job, run_name)
+            branch, head, bases = checkout_pins(source, integration, record, target)
+            command = [*actions._worker_command(manifest, job, run_name, actions.SOL), "--dry-run"]
+            env = actions.worker_environment() | {"DF_DOCS": str(docs), "DF_WT": str(source.parent)}
+            result = subprocess.run(command, cwd=integration, env=env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+            diagnostic = f"df-task: {actions.ambiguous_worker_base(branch, target)}\n"
+            require(result.returncode == 1 and not result.stdout and result.stderr == diagnostic,
+                    f"df-task dry run did not reproduce the ambiguous merge base failure (exit {result.returncode}): "
+                    f"{result.stderr.strip()}")
+            require(flow.read_manifest(manifest_path) == manifest, "manifest changed during recovery validation")
+            require(checkout_pins(source, integration, record, target) == (branch, head, bases),
+                    "Git evidence changed during recovery validation")
+            require(evidence_roots(source) == (docs, reports)
+                    and validate_run_evidence(registry, docs, reports, state, job, run_name) == siblings,
+                    "evidence roots or sibling evidence changed during recovery validation")
+            require(flow.load_state(path, group) == state, "flow state changed during recovery validation")
+            record["handoff_recovery"] = dict(
+                attempt=record["attempt"], run_name=run_name, blocked_reason=record["reason"], reason=reason,
+                confirmed_no_launcher=True, time=int(time.time()), revision=record["revision"],
+                integration_revision=head, merge_bases=bases, released_lease=lease,
+                docs=str(docs), reports=str(reports), registry=str(registry.path), sibling_evidence=siblings,
+                controller_proof=proof,
+                dry_run=dict(argv=command, cwd=str(integration), exit_code=result.returncode, stderr=result.stderr))
+            del record["uncertain_dispatch"]
+            del state["leases"][name]
+            flow.save_state(path, state)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--job", required=True, help="exact blocked flow job name")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--capture-controller-pid", type=int, metavar="PID",
+                      help="emit read-only proof for the original running controller")
+    mode.add_argument("--controller-proof", type=Path, metavar="FILE",
+                      help="corroborate a captured proof before offline recovery")
+    parser.add_argument("--reason", default="", help="operator reason recorded with the recovery evidence")
+    parser.add_argument("--confirm-no-launcher", action="store_true",
+                        help="attest that the stopped flow has no active or pending launcher")
+    args = parser.parse_args(argv)
+    try:
+        if args.capture_controller_pid is not None:
+            require(not (args.confirm_no_launcher or args.reason), "recovery attestation is only for offline recovery")
+            print(json.dumps(capture_controller_proof(args.manifest, args.job, args.capture_controller_pid),
+                             indent=2, sort_keys=True))
+            return 0
+        recover(args.manifest, args.job, args.reason, confirmed_stopped=args.confirm_no_launcher,
+                proof_path=args.controller_proof)
+    except flow.ACTION_ERRORS as error:
+        print(f"df-recover-handoff: {error}", file=sys.stderr)
+        return 1
+    print(f"Released the uncertain handoff and worker lease for {args.job}. The job remains blocked.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,25 @@
+{
+  "id": "fictional-report",
+  "name": "Stock totals pilot",
+  "revision": 1,
+  "outcome": "Publish totals.json and a one-page Markdown brief, showing books 7, tools 3, total 10 and the original CSV SHA-256.",
+  "inputs": ["input.csv"],
+  "scope": ["Read-only input", "Private per-attempt workspace", "New local publication only"],
+  "approval_policy": "Independent review, followed by operator approval.",
+  "budget": {"attempts": 2, "paid_calls": 0},
+  "tasks": [
+    {
+      "id": "report",
+      "depends_on": [],
+      "checks": ["totals", "brief", "source"],
+      "workspace": "<candidate>",
+      "artifacts": ["totals.json", "brief.md"],
+      "delivery": {
+        "adapter": "files",
+        "source": "<candidate>",
+        "destination": "<published/v2>",
+        "expected_base": null
+      }
+    }
+  ]
+}

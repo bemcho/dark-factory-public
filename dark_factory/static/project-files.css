@@ -1,0 +1,51 @@
+.file-browser-tools { display: grid; grid-template-columns: minmax(10rem, 1fr) minmax(12rem, 2fr); gap: .65rem; margin: .6rem 0; }
+.file-browser-tools label, .file-mode-label { display: grid; gap: .2rem; font-size: .84rem; font-weight: 650; }
+.file-browser-tools input, .file-browser-tools select, #file-view { width: 100%; padding: .55rem; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: .35rem; font: .84rem var(--mono); }
+.file-reader-toolbar { display: flex; align-items: center; justify-content: space-between; gap: .7rem; margin-block: .6rem; }
+#file-path { min-width: 0; font: 650 .88rem var(--mono); overflow-wrap: anywhere; }
+#file-view { width: auto; }
+#file-output { min-width: 0; max-height: 78vh; min-height: min(62vh, 35rem); overflow: auto; border: 1px solid var(--line); border-radius: .45rem; background: light-dark(#fff, #1a231d); }
+.file-source { margin: 0; padding: .85rem; overflow: auto; font: .86rem/1.55 var(--mono); tab-size: 4; white-space: pre; color: light-dark(#24292f, #dce8e2); background: light-dark(#fff, #1a231d); }
+.file-source code { font: inherit; }
+.readme-preview { padding: clamp(.85rem, 2vw, 2rem); color: light-dark(#26372e, #e3ece5); line-height: 1.65; overflow-wrap: anywhere; }
+.readme-preview h1, .readme-preview h2, .readme-preview h3, .readme-preview h4 { margin: 1.25em 0 .55em; line-height: 1.2; letter-spacing: -.025em; }
+.readme-preview h1 { font-size: 1.8rem; }
+.readme-preview h2 { font-size: 1.45rem; }
+.readme-preview h3 { font-size: 1.18rem; }
+.readme-preview p, .readme-preview blockquote, .readme-preview ul, .readme-preview ol { margin: .8em 0; }
+.readme-preview a { color: light-dark(#246344, #9bdeb5); text-decoration: underline; }
+.readme-preview code:not(pre code) { font: .9em var(--mono); background: light-dark(#f0f3ef, #304036); border-radius: .2rem; padding: .12em .3em; }
+.readme-preview pre { background: light-dark(#f8faf8, #1b261e); border: 1px solid var(--line); border-radius: .35rem; margin: .85em 0; }
+.readme-preview table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; margin: 1em 0; }
+.readme-preview th, .readme-preview td { padding: .35em .7em; border: 1px solid var(--line); }
+.readme-preview th { background: light-dark(#eff3ec, #2b392f); }
+.readme-preview blockquote { padding-left: 1em; border-left: .2rem solid light-dark(#adbdae, #607b68); color: var(--muted); }
+.readme-preview img, .browser-image { display: block; max-width: 100%; height: auto; margin: .75rem auto; }
+.file-diagram { margin: 1.1rem 0; padding: .75rem; border: 1px solid var(--line); border-radius: .45rem; background: light-dark(#fff, #1a231d); }
+.file-diagram img { background: #fff; border-radius: .25rem; padding: .5rem; max-height: min(70vh, 42rem); object-fit: contain; }
+.file-diagram details { margin-top: .6rem; font-size: .82rem; }
+.file-diagram summary { color: var(--muted); }
+.diagram-renderer { position: fixed; left: -300vw; top: 0; width: 960px; height: 720px; border: 0; pointer-events: none; }
+.preview-output .readme-preview img { width: auto; max-height: none; object-fit: contain; background: transparent; }
+.preview-output .file-source { max-height: 75vh; white-space: pre; overflow-wrap: normal; }
+.diff-scroll { max-height: 75vh; }
+@media (max-width: 600px) {
+  .file-browser-tools { grid-template-columns: 1fr; }
+  #file-output { max-height: 70vh; min-height: min(50vh, 20rem); }
+  .file-source { font-size: .78rem; }
+}
+
+/* The vendored highlighter emits spans, not a theme-specific DOM. */
+:root[data-theme="dark"] :is(.hljs-doctag, .hljs-keyword, .hljs-meta .hljs-keyword, .hljs-template-tag, .hljs-template-variable, .hljs-type, .hljs-variable.language_) { color: #ffaba8; }
+:root[data-theme="dark"] :is(.hljs-title, .hljs-title.class_, .hljs-title.class_.inherited__, .hljs-title.function_) { color: #ddc0ff; }
+:root[data-theme="dark"] :is(.hljs-attr, .hljs-attribute, .hljs-literal, .hljs-meta, .hljs-number, .hljs-operator, .hljs-selector-attr, .hljs-selector-class, .hljs-selector-id, .hljs-variable, .hljs-section) { color: #9bc5ff; }
+:root[data-theme="dark"] :is(.hljs-meta .hljs-string, .hljs-regexp, .hljs-string) { color: #b4e7c2; }
+:root[data-theme="dark"] :is(.hljs-built_in, .hljs-symbol, .hljs-bullet) { color: #ffd0a4; }
+:root[data-theme="dark"] :is(.hljs-code, .hljs-comment, .hljs-formula) { color: #aebeb2; }
+:root[data-theme="dark"] :is(.hljs-name, .hljs-quote, .hljs-selector-pseudo, .hljs-selector-tag) { color: #a0e5bb; }
+:root[data-theme="dark"] :is(.hljs-subst, .hljs-emphasis, .hljs-strong) { color: var(--ink); }
+:root[data-theme="dark"] .hljs-addition { color: #abedbb; background: #213e2b; }
+:root[data-theme="dark"] .hljs-deletion { color: #ffc0b8; background: #41282a; }
+/* Match each inert SVG's own palette (even while a theme change is pending). */
+.file-diagram img[data-theme="light"], .preview-output .file-diagram img[data-theme="light"] { background: #fff; }
+.file-diagram img[data-theme="dark"], .preview-output .file-diagram img[data-theme="dark"] { background: #1a231d; }

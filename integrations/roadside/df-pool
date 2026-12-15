@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Replenish a bounded group of pre-approved independent df-task jobs."""
+import argparse
+from contextlib import nullcontext
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+import df_common as df  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))
+from dark_factory.registry import RunJournalMissing, RunRegistry, project_group, read_run  # noqa: E402
+from dark_factory.state import launch_observation, require  # noqa: E402
+
+POLL_SECONDS = 5
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+JOB_FIELDS = {"name", "cwd", "brief", "destination", "target", "outcome", "approved", "independent"}
+OPTIONAL_FIELDS = {"blocked", "depends_on", "checks"}
+
+
+class PoolJournalPending(ValueError):
+    def __init__(self, path, error):
+        self.path = path
+        super().__init__(f"cannot determine pool occupancy for {path}: {error}")
+
+
+def json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def printable(value):
+    return isinstance(value, str) and value.isprintable() and value.strip() == value
+
+
+def overlaps(path, other):
+    return path.is_relative_to(other) or other.is_relative_to(path)
+
+
+def read_manifest(path):
+    manifest = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=json_object)
+    if isinstance(manifest, dict):
+        manifest.setdefault("cap", df.DEFAULT_AGENT_CAP)
+    require(isinstance(manifest, dict) and manifest.keys() == {"group", "cap", "jobs"},
+            "manifest requires group and jobs with optional cap")
+    group, cap, jobs = (manifest[key] for key in ("group", "cap", "jobs"))
+    require(printable(group) and 0 < len(group) <= 128, "invalid project group")
+    require(type(cap) is int and cap > 0, "cap must be a positive integer")
+    require(isinstance(jobs, list), "jobs must be an array")
+    names, workspaces = set(), set()
+    for job in jobs:
+        require(isinstance(job, dict) and JOB_FIELDS <= job.keys() <= JOB_FIELDS | OPTIONAL_FIELDS,
+                "job has missing or unknown fields")
+        name = job["name"]
+        require(isinstance(name, str) and NAME.fullmatch(name), f"invalid job name {name!r}")
+        require(all(name != other and not name.endswith(f"-{other}") and not other.endswith(f"-{name}")
+                    for other in names), f"duplicate or conflicting job name {name!r}")
+        names.add(name)
+        for field in ("cwd", "brief", "destination"):
+            require(printable(job[field]) and Path(job[field]).is_absolute(), f"{name}: {field} must be absolute")
+        workspace = Path(job["cwd"]).resolve()
+        require(not any(overlaps(workspace, other) for other in workspaces),
+                f"{name}: duplicate or overlapping worktree {workspace}")
+        workspaces.add(workspace)
+        job["cwd"] = str(workspace)
+        require(all(printable(job[field]) for field in ("target", "outcome")), f"{name}: invalid target or outcome")
+        require(all(type(job.get(field, False)) is bool for field in ("approved", "independent", "blocked")),
+                f"{name}: approved, independent and blocked must be booleans")
+        for field, default in (("depends_on", []), ("checks", ["review"])):
+            values = job.get(field, default)
+            require(isinstance(values, list) and all(map(printable, values)) and len(set(values)) == len(values),
+                    f"{name}: invalid {field}")
+        require(job.get("checks", ["review"]), f"{name}: checks must be nonempty")
+    return group, cap, jobs
+
+
+def group_runs(registry, docs, group):
+    """Include local run folders plus other run roots known to the catalog."""
+    try:
+        folders = list(docs.iterdir())
+    except FileNotFoundError:
+        folders = []
+    paths = {folder / "run": False for folder in folders if folder.name.endswith("-factory")}
+    if registry.path.exists() or registry.path.is_symlink():
+        require(registry.path.is_file(), f"run registry is unavailable: {registry.path}")
+    for record in registry.records():
+        require(isinstance(record, dict), "invalid run record in registry")
+        path = Path(record.get("path", ""))
+        require(path.is_absolute(), f"invalid run path in registry: {path}")
+        ident, name = record.get("project_id"), record.get("name")
+        require(printable(ident) and printable(name), f"invalid project identity in run registry: {path}")
+        try:
+            declared = project_group(path, ident, name, record.get("project_group"))["id"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"invalid project group in run registry: {path}") from error
+        require(printable(declared), f"invalid project group in run registry: {path}")
+        if group is None:
+            # The cross-group scan also sees retired temporary projects.
+            # Skip missing journals in the extra scan. Keep the normal group
+            # admission checks strict, and surface unreadable existing runs.
+            try:
+                (path / "events.json").lstat()
+            except FileNotFoundError:
+                continue
+        if group is None or declared == group:
+            paths[path] = True
+    for path, registered in sorted(paths.items()):
+        try:
+            # df-task creates the folder before init publishes its journal.
+            # Delay admission during that window, then fail closed as usual.
+            if not registered:
+                for _ in range(20):
+                    if (path / "events.json").exists():
+                        break
+                    time.sleep(0.1)
+            state = read_run(path)
+            project = state["project"]
+            declared = project_group(path, project["id"], project["name"], project.get("project_group"))["id"]
+            require(not registered or group is None or declared == group, "journal group differs from registry")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            if isinstance(error, RunJournalMissing) and not registered and path.parent.is_dir():
+                raise PoolJournalPending(path, error) from error
+            raise ValueError(f"cannot determine pool occupancy for {path}: {error}") from error
+        if group is None or declared == group:
+            yield dict(state, handoffs=path.parent / "handoffs")
+
+
+def launcher_released(state, attempt):
+    handoffs = state.get("handoffs")
+    if handoffs is None or not attempt or Path(attempt).name != attempt:
+        return False
+    try:
+        with (handoffs / f".launch-{attempt}.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+    except OSError:
+        return False
+
+
+def journal_occupancy(state):
+    """Return unresolved launch events and pending writer task IDs from a replayed journal."""
+    launches = {}
+    stopped_at = {}
+    latest_reopen = {}
+    rebase_events = {}
+    worker_starts = {}
+    for index, event in enumerate(state["events"]):
+        kind = event.get("type")
+        task_id, attempt = event.get("task_id"), event.get("attempt_id")
+        if kind in {"rebase", "rebase_blocked_delivery"}:
+            rebase_events.setdefault(attempt, []).append((index, event))
+        elif kind == "finish_delivery" and launcher_released(state, attempt):
+            # The replay validated the receipt for this attempt.
+            stopped_at[task_id, attempt, "worker"] = index
+            stopped_at[task_id, attempt, "reviewer"] = index
+        elif kind in {"interrupt", "block", "cancel", "resume"} and event.get("confirmed_stopped") is True:
+            # The stop confirmation in the journal applies to the writer.
+            stopped_at[task_id, attempt, "worker"] = index
+        if "launch" not in event:
+            continue
+        launch = launch_observation(event)
+        require(launch and attempt is not None, "unrecognized launch record")
+        role, phase = launch["role"], launch["phase"]
+        key = (task_id, attempt, launch["id"])
+        if key in launches:
+            previous_role, _, _ = launches[key]
+            require(phase != "start", f"ambiguous launch sequence for {attempt}")
+            require(previous_role == role, f"conflicting launch roles for {attempt}")
+        launches[key] = role, phase, index
+        if role == "worker" and phase == "start":
+            worker_starts.setdefault(attempt, []).append(index)
+    for task in state["tasks"].values():
+        attempt = task.get("current_attempt")
+        reopenings = [rebase for rebase in task.get("rebases", [])
+                      if rebase["attempt_id"] == attempt and rebase["superseded_candidate"]]
+        if reopenings:
+            latest = reopenings[-1]
+            matching = [(index, event) for index, event in rebase_events.get(attempt, [])
+                        if event["expected_base"] == latest["to"] and event["reason"] == latest["reason"]]
+            require(matching, f"missing journal event for reopened rebase in {attempt}")
+            latest_reopen[attempt] = matching[-1][0]
+    active = [state["events"][index] for (task_id, attempt, _), (role, phase, index) in launches.items()
+              if phase == "start" and index >= stopped_at.get((task_id, attempt, role), 0)]
+    pending = []
+    for task_id, task in state["tasks"].items():
+        if not task["writer_pending"]:
+            continue
+        attempt = task.get("current_attempt")
+        reopen_index = latest_reopen.get(attempt)
+        if reopen_index is None:
+            launched = any(launched_attempt == attempt for _, launched_attempt, _ in launches)
+        else:
+            launched = any(index > reopen_index for index in worker_starts.get(attempt, []))
+        if not launched:
+            pending.append(task_id)
+    return active, pending
+
+
+def occupied_slots(state):
+    """Count unresolved launches and pending writers from a replayed journal."""
+    active, pending = journal_occupancy(state)
+    return len(active), len(pending)
+
+
+def plan(registry, docs, group, jobs):
+    occupied = pending = 0
+    names, workspaces = set(), set()
+    for state in group_runs(registry, docs, group):
+        active, reserved = occupied_slots(state)
+        occupied += active
+        pending += reserved
+        names.update(state["tasks"])
+        workspaces.update(Path(task["spec"]["workspace"]).resolve() for task in state["tasks"].values())
+
+    ready, skipped = [], []
+    for job in jobs:
+        name = job["name"]
+        if not job["approved"] or not job["independent"] or job.get("blocked") or job.get("depends_on"):
+            skipped.append((name, "requires approval, independence and no blockers or dependencies"))
+        elif name in names or any(overlaps(Path(job["cwd"]), path) for path in workspaces):
+            skipped.append((name, "existing run"))
+        else:
+            ready.append(job)
+    return occupied, pending, ready, skipped
+
+
+def task_command(job, group):
+    command = [str(HERE / "df-task"), job["name"], "--runtime=codex", f"--group={group}"]
+    command.extend(f"--{key}={job[key]}" for key in ("cwd", "brief", "destination", "target", "outcome"))
+    command.extend(f"--check={check}" for check in job.get("checks", ["review"]))
+    return command
+
+
+def run_pool(registry, docs, group, cap, jobs, args, lock):
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    last_summary = None
+    while not stopping:
+        active, pending, ready, skipped = plan(registry, docs, group, jobs)
+        batch = ready[:max(0, cap - active - pending)]
+        summary = (f"{group}: {active} active, {pending} pending writers, cap {cap}, "
+                   f"{len(ready)} eligible")
+        if summary != last_summary:
+            print(summary, flush=True)
+            last_summary = summary
+        if args.dry_run:
+            for name, reason in skipped:
+                print(f"Skip {name}: {reason}")
+        commands = [task_command(job, group) for job in batch]
+        # Validate the whole batch before the first reservation is made.
+        for command in commands:
+            if stopping:
+                return
+            result = subprocess.run([*command, "--dry-run"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True)
+            require(result.returncode == 0, result.stderr.strip() or f"preflight failed for {command[1]}")
+        for command in commands:
+            if stopping:
+                return
+            if args.dry_run:
+                print(f"Would start {command[1]}")
+            else:
+                # If this controller dies mid-handoff, df-task keeps the lock
+                # through its durable claim. Its launcher inherits no lock.
+                result = subprocess.run([*command, "--detach"], stdin=subprocess.DEVNULL,
+                                        pass_fds=(lock.fileno(),))
+                require(result.returncode == 0, f"handoff failed for {command[1]}; inspect its run")
+        if args.once or args.dry_run or not ready:
+            return
+        if not stopping:
+            time.sleep(POLL_SECONDS)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="show one pass without creating any runs or locks")
+    mode.add_argument("--once", action="store_true", help="fill available slots once and exit")
+    args = parser.parse_args()
+    try:
+        require(all(os.environ.get(key, "").strip() for key in ("DF_DOCS", "DF_WT")),
+                "set DF_DOCS and DF_WT for this project")
+        docs = df.DOCS.resolve()
+        group, cap, jobs = read_manifest(args.manifest)
+        registry = RunRegistry()
+        lock = nullcontext()
+        if not args.dry_run:
+            registry.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            key = hashlib.sha256(group.encode()).hexdigest()
+            lock = (registry.root / f"pool-{key}.lock").open("a")
+        with lock as handle:
+            if handle is not None:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise ValueError(f"another controller is running for {group!r}") from error
+            run_pool(registry, docs, group, cap, jobs, args, handle)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
+        sys.exit(f"df-pool: {error}")
+
+
+if __name__ == "__main__":
+    main()
