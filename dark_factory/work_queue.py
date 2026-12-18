@@ -84,7 +84,8 @@ def local_json(path, *, limit=JSON_LIMIT):
         return None
 
 
-def durable_json(path, record):
+def durable_json(path, record, *, capture_stat=False):
+    """Atomically publish JSON, optionally returning the pre-rename file stat."""
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
         temporary = Path(handle.name)
         try:
@@ -92,8 +93,10 @@ def durable_json(path, record):
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+            written = os.fstat(handle.fileno()) if capture_stat else None
             os.replace(temporary, path)
             sync_directory(path.parent)
+            return written
         finally:
             temporary.unlink(missing_ok=True)
 

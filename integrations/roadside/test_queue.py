@@ -799,7 +799,7 @@ class DfLaunchTest(unittest.TestCase):
             beats = Path(os.environ['DF_STUB_BEATS'])
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
-                if any(handoffs.glob('*-launch-confirmed.json')) and beats.read_text().count('\\n') >= 2:
+                if beats.is_file() and any(handoffs.glob('*-launch-confirmed.json')) and beats.read_text().count('\\n') >= 2:
                     sys.exit(0)
                 time.sleep(0.05)
             sys.exit('supervisor did not confirm and beat')

@@ -149,8 +149,10 @@ class DfStageTests(unittest.TestCase):
         self.git(self.integration, "commit", "-am", "integration change")
         before = self.git(self.integration, "rev-parse", "HEAD")
         self.state["jobs"]["fixture"].update(phase="stage", revision=revision, reason="review PASS")
-        with self.assertRaisesRegex(RuntimeError, "merge conflict"):
+        with self.assertRaisesRegex(df_stage.MergeConflict, "merge conflict") as failed:
             df_stage.advance(self.manifest, self.job, self.state)
+        self.assertEqual(failed.exception.paths, ["base.txt"])
+        self.assertEqual(failed.exception.head, before)
         self.assertEqual(self.git(self.integration, "rev-parse", "HEAD"), before)
 
     def test_same_tip_branch_switch_around_merge_is_rejected(self):
@@ -214,6 +216,13 @@ class DfStageTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "moved after its revision was pinned"):
                 df_stage.advance(self.manifest, self.job, self.state)
         queue.assert_not_called()
+
+    def test_plan_never_uses_another_revisions_failed_check(self):
+        entry = dict(job_id="check-id", revision="a" * 40, plan_origin={"branch": "task/example"})
+        with patch.object(df_stage, "_queue", return_value={
+                "id": "check-id", "state": "failed", "revision": "b" * 40}):
+            with self.assertRaisesRegex(RuntimeError, "different pinned revision"):
+                df_stage._poll(self.manifest, entry, "repair")
 
     def test_failed_check_repairs_but_failed_integration_verification_blocks(self):
         entry = self.state["jobs"]["fixture"]

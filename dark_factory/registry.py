@@ -19,11 +19,13 @@ from .state import RunStore, nonempty
 from .task_queue import live_jobs, pending_jobs, queue_units
 from .watch import attempt_health
 from .work_summary import task_summary
+from .work_queue import local_json
 
 
 RUN_ID = re.compile(r"[0-9a-f]{64}")
+HEARTBEAT_MAX_AGE = 15
 FLOW_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-TERMINAL = {"delivered", "cancelled"}
+TERMINAL = {"delivered", "completed", "cancelled"}
 MANAGED_PHASES = {"ready", "working", "repair", "check", "checking", "review", "reviewing",
                   "stage", "verify", "verifying"}
 RUN_STATE_ORDER = ("active", "waiting", "managed", "outside", "history", "unavailable")
@@ -104,6 +106,51 @@ def read_run(path):
     return state
 
 
+def recorded_task_scope(record):
+    """Return the persisted repository and declared paths for a run, if complete."""
+    fields = {"paths", "git_destinations", "git_common_dirs"}
+    scope = record.get("task_scope")
+    if not isinstance(scope, dict) or scope.keys() != fields:
+        return None
+    paths = {}
+    for key, values in scope.items():
+        if not isinstance(values, list) or not all(
+                isinstance(value, str) and value.isprintable() and Path(value).is_absolute()
+                and str(Path(value)) == value and ".." not in Path(value).parts for value in values):
+            return None
+        paths[key] = tuple(Path(value) for value in values)
+    if (not paths["paths"] or not set(paths["git_destinations"]) <= set(paths["paths"])
+            or bool(paths["git_destinations"]) != bool(paths["git_common_dirs"])):
+        return None
+    return paths
+
+
+def registration_task_scope(state, cache=None):
+    """Capture task ownership while the immutable task specifications are readable."""
+    from .current_jobs import repository_common
+
+    paths, destinations = set(), set()
+    known_repos = {} if cache is None else cache
+    for task in state["tasks"].values():
+        spec = task["spec"]
+        delivery = spec["delivery"]
+        paths.update(map(Path, (spec["workspace"], delivery["source"], delivery["destination"])))
+        if delivery["adapter"] == "git":
+            destinations.add(Path(delivery["destination"]))
+    try:
+        if not paths or any(not str(path).isprintable() or path.resolve() != path for path in paths):
+            return None
+        for repo in destinations - known_repos.keys():
+            known_repos[repo] = repository_common(repo)
+        common_dirs = {known_repos[repo] for repo in destinations}
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if None in common_dirs:
+        return None
+    return {"paths": sorted(map(str, paths)), "git_destinations": sorted(map(str, destinations)),
+            "git_common_dirs": sorted(common_dirs)}
+
+
 class RunRegistry:
     def __init__(self, root=None):
         state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
@@ -181,12 +228,19 @@ class RunRegistry:
                 if honor_unregistered:
                     return None
                 self.write([i for i in forgotten if i != ident], self.forgotten_path)
-            if not any(record.get("id") == ident for record in records):
-                records.append({"id": ident, "path": str(path), "name": project["name"],
-                                "project_id": project["id"], "revision": project["revision"],
-                                "project_group": project_group(path, project["id"], project["name"],
-                                                               project.get("project_group")),
-                                "registered_at": datetime.now(timezone.utc).isoformat()})
+            record = next((record for record in records if record.get("id") == ident), None)
+            if record is None:
+                record = {"id": ident, "path": str(path), "name": project["name"],
+                          "project_id": project["id"], "revision": project["revision"],
+                          "project_group": project_group(path, project["id"], project["name"],
+                                                         project.get("project_group")),
+                          "registered_at": datetime.now(timezone.utc).isoformat()}
+                records.append(record)
+                if scope := registration_task_scope(state):
+                    record["task_scope"] = scope
+                self.write(records)
+            elif recorded_task_scope(record) is None and (scope := registration_task_scope(state)):
+                record["task_scope"] = scope
                 self.write(records)
         return ident
 
@@ -229,20 +283,32 @@ class RunRegistry:
                     directories.clear()
 
 
+def retry_guidance(job):
+    """Bounded operator guidance without copying arbitrary worker or review text."""
+    if not isinstance(job, dict) or job.get("phase") != "blocked":
+        return ""
+    reason = job.get("reason")
+    if reason == "review requested repair; retry limit reached":
+        action = ("Review requested changes. For code, request a scoped successor, file clearance, "
+                  "a new check and independent review. Evidence-only disputes require approval for re-review.")
+    elif reason in ("attempt limit reached", "worker retry limit reached",
+                    "worker capacity unavailable; retry limit reached"):
+        action = "Inspect worker exit and capacity with the lead. Preserve the candidate and attempt history."
+    else:
+        return ""
+    attempt, revision = job.get("attempt"), job.get("revision")
+    count = f" on attempt {attempt}" if type(attempt) is int and 1 <= attempt <= 4 else ""
+    pin = f" at {revision[:10]}" if isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision) else ""
+    return f"Retry limit reached{count}{pin}. {action}"
+
+
 def current_heartbeat(beat, group):
     now = time.time()
     if (isinstance(beat, dict) and beat.get("group") == group
             and beat.get("event") == "heartbeat" and type(beat.get("timestamp")) is int
-            and now - 15 <= beat["timestamp"] <= now):
+            and now - HEARTBEAT_MAX_AGE <= beat["timestamp"] <= now):
         return beat
     return None
-
-
-def read_controller_heartbeat(path, group):
-    try:
-        return current_heartbeat(json.loads(path.read_text()), group)
-    except (OSError, ValueError, OverflowError):
-        return None
 
 
 def heartbeat_job_ids(beat):
@@ -251,6 +317,96 @@ def heartbeat_job_ids(beat):
             and len(ids) == len(set(ids))):
         return frozenset(ids)
     return None
+
+
+def confirmed_withdrawals(state):
+    """Hide a cancelled review only while its terminal evidence still matches."""
+    jobs, leases, batch = state.get("jobs"), state.get("leases", {}), state.get("stage_batch", {})
+    if not all(isinstance(item, dict) for item in (jobs, leases, batch)):
+        return set()
+    members = batch.get("members", [])
+    if not isinstance(members, list):
+        return set()
+    result = set()
+    for name, row in jobs.items():
+        if not isinstance(row, dict) or not isinstance(record := row.get("withdrawal"), dict):
+            continue
+        if (name in leases or name in members or name == state.get("stage_owner")
+                or row.get("uncertain_dispatch") or "in_flight" in row
+                or row.get("phase") != "blocked" or row.get("reason") != "owner withdrew reviewed candidate"):
+            continue
+        attempt = row.get("attempt")
+        if (type(attempt) is not int or not 1 <= attempt <= 4
+                or row.get("run_name") != (name if attempt == 1 else f"{name}-retry-{attempt}")
+                or not all(nonempty(record.get(k)) for k in ("group", "revision", "check", "reason",
+                                                             "review_launch", "journal"))
+                or not isinstance(record.get("lease"), dict) or not record["lease"]
+                or type(record.get("time")) is not int):
+            continue
+        pins = dict(group=state.get("group"), job=name, attempt=attempt, revision=row.get("revision"),
+                    check=row.get("job_id"), time=row.get("updated"))
+        if all(record.get(key) == value for key, value in pins.items()):
+            result.add(name)
+    return result
+
+
+def confirmed_successors(state, links, names):
+    """Archive only released failures with an explicitly linked, started replacement."""
+    if not isinstance(links, dict) or not names:
+        return {}
+    jobs = state.get("jobs")
+    leases = state.get("leases", {})
+    batch = state.get("stage_batch", {})
+    if not all(isinstance(item, dict) for item in (jobs, leases, batch)):
+        return {}
+    if not isinstance(batch.get("members", []), list):
+        return {}
+    result = {}
+    for old, new in links.items():
+        if (not isinstance(new, str) or old not in names or new not in names or new in links
+                or old in leases or old == state.get("stage_owner")
+                or old in batch.get("members", ())):
+            continue
+        prior, current = jobs.get(old), jobs.get(new)
+        if not isinstance(prior, dict) or not isinstance(current, dict):
+            continue
+        if (prior.get("phase") != "blocked" or prior.get("uncertain_dispatch") or prior.get("in_flight")
+                or prior.get("reason") not in ("worker exited without a new commit",
+                                               "review requested repair; retry limit reached", "attempt limit reached")
+                or current.get("uncertain_dispatch") or current.get("phase") not in
+                ("working", "check", "checking", "review", "reviewing", "stage", "verify", "verifying",
+                 "verified", "blocked", "repair")):
+            continue
+        attempt = current.get("attempt")
+        if (type(attempt) is int and 1 <= attempt <= 4
+                and current.get("run_name") == (new if attempt == 1 else f"{new}-retry-{attempt}")):
+            result[old] = new
+    return result
+
+
+def retired_flow(folder, state, heartbeat, *, allow_fresh=False):
+    """Only an explicitly retired, drained controller can leave the live dashboard."""
+    if not heartbeat or heartbeat.get("group") != folder.name or heartbeat.get("event") != "heartbeat":
+        return False
+    stamp = heartbeat.get("timestamp")
+    if type(stamp) is not int or not 0 < stamp <= time.time():
+        return False
+    if not allow_fresh and current_heartbeat(heartbeat, folder.name):
+        return False
+    marker = local_json(folder / "retired.json")
+    if marker != {"group": folder.name, "last_heartbeat": stamp}:
+        return False
+    ids = heartbeat_job_ids(heartbeat)
+    jobs = state.get("jobs")
+    if (ids is None or heartbeat.get("blockers") or heartbeat.get("blocked_stage_id")
+            or state.get("group") != folder.name or not isinstance(jobs, dict)
+            or state.get("leases") or state.get("stage_owner") or state.get("stage_batch")):
+        return False
+    for job in jobs.values():
+        if (not isinstance(job, dict) or job.get("phase") not in ("verified", "blocked", "ready")
+                or job.get("in_flight") or job.get("uncertain_dispatch")):
+            return False
+    return all(jobs.get(name, {}).get("phase") == "verified" for name in ids)
 
 
 def known_destination(value):
@@ -294,7 +450,7 @@ def flow_context(row, flow):
         return row | {"state": "outside", "note": outside_note} if outside else row
     current = job.get("run_name")
     attempt = job.get("attempt")
-    if type(attempt) is not int or not 1 <= attempt <= 3:
+    if type(attempt) is not int or not 1 <= attempt <= 4:
         return row
     if job.get("retry_reserved") is True and attempt > 1:
         # Capacity failover reserves the next attempt before changing run_name.
@@ -308,13 +464,19 @@ def flow_context(row, flow):
     if phase == "verified":
         return row | {"state": "history", "note": "Verified on integration · delivery tracked separately"}
     if phase == "blocked":
+        if base in flow.get("withdrawn", ()):
+            return row | {"state": "history", "note": "Withdrawn before staging · review retained"}
+        if successor := flow.get("superseded_by", {}).get(base):
+            return row | {"state": "history", "note": f"Superseded by {successor}"}
+        if flow.get("retired") and not protected:
+            return row | {"state": "outside", "note": "Retired lane · inspect run evidence"}
         if outside:
             return row | {"state": "outside", "note": outside_note}
         reason = str(job.get("reason", ""))
         if reason.startswith("worktree is not clean:"):
             note = "Uncommitted draft · inspect the worktree"
         elif "limit reached" in reason:
-            note = "Retry limit reached · review the last attempt"
+            note = retry_guidance(job) or "Retry limit reached · review the last attempt"
         elif reason.startswith("review completed without a structured"):
             note = "Missing verdict · check the review report"
         elif reason.startswith("worker exited without a new commit"):
@@ -505,12 +667,16 @@ class RunCatalog:
                     return {}
                 try:
                     path = self.registry.root / "flows" / group / "state.json"
-                    beat = read_controller_heartbeat(path.with_name("heartbeat.json"), group)
+                    snapshot = local_json(path.with_name("heartbeat.json"))
+                    beat = current_heartbeat(snapshot, group)
                     data = json.loads(path.read_text())
                     if isinstance(data, dict) and data.get("group") == group:
                         ids = heartbeat_job_ids(beat)
                         live = beat is not None and ("manifest_job_ids" not in beat or ids is not None)
-                        return data | {"controller_live": live, "manifest_job_ids": ids}
+                        return data | {"controller_live": live, "manifest_job_ids": ids,
+                                       "withdrawn": confirmed_withdrawals(data),
+                                       "superseded_by": confirmed_successors(data, (beat or {}).get("superseded_by"), ids),
+                                       "retired": not beat and retired_flow(path.parent, data, snapshot)}
                     return {}
                 except (OSError, ValueError, AttributeError):
                     return {}

@@ -43,6 +43,25 @@ class ChannelTests(unittest.TestCase):
     def heartbeat(self, group="demogame-agent1", **manifest):
         return snapshot({"group": group, "jobs": {}}, {"cap": 4, "jobs": [], **manifest}, {})
 
+    def test_activity_commands_report_and_clear_only_the_calling_lane(self):
+        key = ("--owner", "artist", "--task", "courtyard")
+        report = self.cli("lead", "activity", *key, "--status", "blocked",
+                          "--ttl-minutes", "90", "Waiting for a model")
+        self.assertEqual(report["expires"] - report["updated"], 5400)
+        self.assertEqual(report["status"], "blocked")
+        self.assertEqual(report["project"], "demogame")
+        self.assertEqual(report["lane"], "lead")
+        self.assertEqual(report["owner"], "artist")
+        self.assertEqual(report["note"], "Waiting for a model")
+        self.assertEqual(self.cli("artist", "inbox"), [])
+        self.assertEqual(self.cli("artist", "activity-clear", *key), {"cleared": False})
+        self.assertEqual(self.cli("lead", "activity-clear", *key), {"cleared": True})
+        self.assertEqual(self.cli("lead", "activity-clear", *key, json_mode=False),
+                         "No matching activity report from this lane.\n")
+        denied = self.cli("lead", "activity", *key, "--status", "done", "--ttl-minutes", "481",
+                          "Finished", check=False)
+        self.assertEqual(denied.returncode, 2)
+
     @unittest.skipUnless(importlib.util.find_spec("rich"), "optional terminal renderer")
     def test_terminal_cards_are_literal_and_separated(self):
         class Terminal(io.StringIO):
@@ -66,6 +85,28 @@ class ChannelTests(unittest.TestCase):
         self.assertIn(r"\x1b[2J\u202e", cards)
         self.assertNotIn("\x1b[2J", cards)
         self.assertIn(first["id"], cards)
+
+    def test_clearance_ack_is_not_execution(self):
+        lead = channel.PROJECT_OWNER
+        args = ("clearance", "--to", "agent4", "--job", "tide", "--key", "slot1", "Check scope")
+        self.assertEqual(self.cli(lead, "clearances"), [])
+        self.assertNotEqual(self.cli("agent3", *args, check=False).returncode, 0)
+        first = self.cli(lead, *args)
+        self.cli("agent4", "ack", first["id"])
+        self.assertEqual(self.cli(lead, *args)["id"], first["id"])
+        self.assertNotEqual(self.cli(lead, *args[:-1], "Different", check=False).returncode, 0)
+        row, = self.cli("agent4", "clearances")
+        self.assertTrue(row["acknowledged"])
+        self.assertEqual(row["status"], "pending")
+        close = ("clearance-close", row["id"], "Scope missing")
+        self.assertNotEqual(self.cli("agent3", *close, check=False).returncode, 0)
+        self.cli("agent4", *close)
+        self.cli("agent4", *close)
+        self.assertFalse(self.cli(lead, "clearances"))
+        self.assertEqual(self.cli(lead, "clearances", "--all")[0]["status"], "closed")
+        notice, = self.cli(lead, "inbox")
+        self.assertIn("Scope missing", notice["text"])
+        self.assertEqual(len(self.cli(lead, "history")), 2)
 
     def test_once_is_atomic_across_senders_retries_and_acknowledgements(self):
         def send(_):
@@ -119,6 +160,26 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(channel.recent("demogame")[0], after)
         self.assertEqual(stat.S_IMODE(self.directory.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(self.database.stat().st_mode), 0o600)
+
+    def test_unsafe_store_reports_only_file_class_and_recovers_after_removal(self):
+        message = channel.send("demogame", "agent2", "agent1", "ready")
+        for suffix, label in (("-journal", "rollback journal"), ("-wal", "WAL"),
+                              ("-shm", "shared memory"), ("", "database")):
+            with self.subTest(suffix=suffix):
+                path = self.database.with_name(self.database.name + suffix)
+                if suffix:
+                    path.symlink_to(self.database)
+                else:
+                    path.chmod(0o644)
+                with self.assertRaises(channel.ChannelError) as caught:
+                    channel.inbox("demogame", "agent1")
+                self.assertIn(f"({label})", str(caught.exception))
+                self.assertNotIn("demogame", str(caught.exception))
+                if suffix:
+                    path.unlink()
+                else:
+                    path.chmod(0o600)
+                self.assertEqual(channel.inbox("demogame", "agent1"), [message])
 
     def test_journal_disappears_during_stat_or_is_replaced(self):
         message = channel.send("demogame", "agent2", "agent1", "ready")
@@ -223,6 +284,31 @@ class ChannelTests(unittest.TestCase):
         self.assertNotIn("unread", self.heartbeat(lane="agent1")["summary"])
         self.assertEqual(self.cli("agent1", "send", "--to", "all", "text", check=False).returncode, 2)
         self.assertEqual(outside.read_text(), "untouched")
+
+    def test_mailbox_edit_during_directory_sync_is_not_cached(self):
+        path = self.home.parent / "heartbeat.json"
+        event = {"summary": "original"}
+
+        def edit_mailbox(directory):
+            path.write_text("{")
+
+        def edit_same_size(directory):
+            timestamp = path.stat().st_mtime_ns + 1_000_000_000
+            path.write_text(path.read_text().replace("original", "tampered"))
+            os.utime(path, ns=(timestamp, timestamp))
+
+        def replace_mailbox(directory):
+            replacement = directory / "other"
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+
+        for change in (edit_mailbox, edit_same_size, replace_mailbox):
+            with self.subTest(change=change.__name__), patch(
+                    "dark_factory.work_queue.sync_directory", side_effect=change):
+                identity = df_heartbeat.deliver(path, event, None)
+                self.assertNotEqual(identity, df_heartbeat.mailbox_identity(path))
+        identity = df_heartbeat.deliver(path, event, None)
+        self.assertEqual(identity, df_heartbeat.mailbox_identity(path))
 
     def test_controller_rechecks_mailbox_on_events_without_replaying_hook(self):
         path = self.home.parent / "heartbeat.json"

@@ -14,6 +14,7 @@ import json
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 HOME = Path.home()
@@ -34,15 +35,27 @@ def run_folder(name):
     return folders[-1]
 
 
-def factory(folder, *args, pass_fds=()):
+def factory(folder, *args):
     """Run the factory CLI on the run in `folder`; the caller reads the return code."""
     # errors="replace": undecodable output must not raise before the outcome is judged.
     return subprocess.run([PY, "-m", "dark_factory", "--run-dir", str(folder / "run"), *args], cwd=FACTORY,
-                          text=True, errors="replace", capture_output=True, pass_fds=pass_fds)
+                          text=True, errors="replace", capture_output=True)
 
 
-def record(folder, label, event, *, pass_fds=()):
-    """Record the next numbered handoff, retaining it if the outcome is uncertain."""
+# Lock order for every path that takes more than one of these, counting the locks of a subprocess it waits for:
+#
+#   1. the source checkout       df_stage.staging_lock, df-task
+#   2. the run's record lock     handoffs/.record.lock, below
+#   3. the run catalog           dark_factory.registry.RunRegistry.locked
+#   4. the flow state            df_flow.flow_state_lock
+#   5. the run's own journal     delivery.lock, then events.lock, in dark_factory
+#
+# `record` takes 2, and its subprocess takes 3 and 5 for a claim, a launch start or a rebase. `record_in_process`
+# takes 2, so its `append` can take 3, 4 and 5. Never call either while holding 3 or 4. A path that needs an
+# earlier lock later must not wait for it (LOCK_NB).
+@contextmanager
+def numbered_handoff(folder, label, event):
+    """Yield the next numbered handoff for recording. It stays temporary unless the caller succeeds."""
     handoffs = folder / "handoffs"
     # Serialize numbering and recording across helpers.
     with (handoffs / ".record.lock").open("a") as lock:
@@ -56,9 +69,33 @@ def record(folder, label, event, *, pass_fds=()):
         path = handoffs / f"{max(numbers, default=0) + 1:02d}-{label}.json"
         temporary = path.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(event, indent=2) + "\n")
+        yield temporary
+        temporary.rename(path)
+        print(f"{path.name} recorded in {folder.name}")
+
+
+def record_in_process(folder, label, event, append):
+    """Record the next numbered handoff through `append`. Any failure is a ValueError that says what became of it."""
+    with numbered_handoff(folder, label, event) as temporary:
         try:
-            options = {"pass_fds": pass_fds} if pass_fds else {}
-            done = factory(folder, "record", str(temporary), **options)
+            append(event)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+            temporary.unlink()  # Refused, as `dark_factory record` reports these.
+            raise ValueError(f"{label}: record failed: {described(error)}") from error
+        except Exception as error:
+            raise ValueError(f"{label}: record failed, event retained at {temporary}: {described(error)}") from error
+
+
+def described(error):
+    """The message of an error we raise ourselves, or the type as well when the message alone says nothing."""
+    return str(error) if isinstance(error, (OSError, RuntimeError, ValueError)) else repr(error)
+
+
+def record(folder, label, event):
+    """Record the next numbered handoff, retaining it if the outcome is uncertain."""
+    with numbered_handoff(folder, label, event) as temporary:
+        try:
+            done = factory(folder, "record", str(temporary))
         except OSError as error:
             sys.exit(f"{label}: record failed, event retained at {temporary}: {error}")
         if done.returncode < 0:
@@ -71,8 +108,6 @@ def record(folder, label, event, *, pass_fds=()):
                 temporary.unlink()
                 sys.exit(f"{label}: record failed:\n{done.stdout}{done.stderr}")
             sys.exit(f"{label}: record failed, event retained at {temporary}:\n{done.stdout}{done.stderr}")
-        temporary.rename(path)
-        print(f"{path.name} recorded in {folder.name}")
 
 
 def review_round(folder, task, attempt, verdict, *, completed=False, **metadata):

@@ -1,5 +1,6 @@
 """Worker and read-only review actions for the opt-in df-flow controller."""
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,13 +9,16 @@ import subprocess
 import time
 from types import SimpleNamespace
 
+from dark_factory import approvals
 from dark_factory.promotion import _git as _read_git, _git_layout, _require_quiet
-from dark_factory.state import GIT_COMMIT_ID, RunStore
+from dark_factory.state import GIT_COMMIT_ID, RunStore, require
 from dark_factory.watch import BEAT_LATE, parse_time, process_alive, read_heartbeat
 from dark_factory.work_queue import local_json
 from df_common import HANDOFF_TIMEOUT_REASON
 from df_launch_progress import CAPACITY as CODEX_CAPACITY
+import df_heartbeat
 import df_stage
+import df_plan
 
 HERE = Path(__file__).resolve().parent
 launch_process = subprocess.Popen
@@ -256,7 +260,7 @@ def _worker_command(manifest, job, name, model, brief=None):
     effort = "high" if model == LUNA else job.get("worker_effort", "high")
     runtime = job.get("worker_runtime", "codex")
     command = [PYTHON, str(HERE / "df-task"), name, f"--runtime={runtime}", f"--model={model}", f"--effort={effort}",
-               f"--group={manifest['group']}"]
+               f"--group={manifest['group']}", f"--flow-job={job['name']}"]
     command.extend(f"--{key}={brief if key == 'brief' and brief else job[key]}"
                    for key in ("cwd", "brief", "destination", "target", "outcome"))
     command += ["--check=review", "--detach"]
@@ -337,7 +341,12 @@ def _repair_brief(run, job, state):
         if value:
             feedback.append(f"{key}: {json.dumps(value, ensure_ascii=False, sort_keys=True)}")
     try:
-        original = Path(job["brief"]).read_text(encoding="utf-8")
+        data = Path(job["brief"]).read_bytes()
+        if job.get("plan_recovery"):
+            df_plan.check_brief(job, data)
+        if df_plan.pending(state):
+            feedback.append(df_plan.instructions(job, state))
+        original = data.decode("utf-8")
         brief.parent.mkdir(parents=True, exist_ok=True)
         brief.write_text(original + "\n\nRepair feedback and check evidence:\n" +
                          ("\n\n".join(feedback) if feedback else state.get("reason", "Review requested repair.")) + "\n",
@@ -397,13 +406,47 @@ def check_worker_retry(manifest, job, state):
     return _clean_revision(checkout, revision), branch
 
 
+def admission_pin(manifest, job, evidence):
+    """Match the original, still-current owner decision before first dispatch."""
+    project, ident = evidence["project"], evidence["approval"]
+    channel, lane = df_heartbeat.channel_address(manifest["group"], manifest)
+    require(channel == project and job.get("line", lane) == lane,
+            "approval project and lane must match the flow")
+    decisions = [item for item in approvals.listing(project, include_closed=True)
+                 if item["job"] == job["name"] and item["lane"] == lane]
+    require(decisions and decisions[-1]["id"] == ident and decisions[-1]["status"] == "approved",
+            "current owner approval for this job and lane is required")
+    refs = re.findall(r"\bDF approval ([0-9a-f]{8,32})\b", job["outcome"])
+    require(len(refs) == 1 and [item["id"] for item in decisions if item["id"].startswith(refs[0])] == [ident],
+            "saved assignment must identify this exact DF approval")
+    receipt = decisions[-1]
+    require(hashlib.sha256(Path(job["brief"]).read_bytes()).hexdigest() == evidence["brief_sha256"],
+            "worker brief changed after admission recovery")
+    require(receipt["decided"] and int(receipt["decided"]) <= evidence["blocked_at"]
+            and sorted(job.get("paths", [])) == receipt["paths"] == sorted(job.get("write_scope", [])),
+            "approval must predate the block and cover exactly the saved paths and write scope")
+    source = Path(job["cwd"])
+    branch = _read_git(source, "branch", "--show-current")
+    require(branch and branch != job["target"]
+            and evidence["blocked_reason"] == ambiguous_worker_base(branch, job["target"]),
+            "expected the original ambiguous merge base rejection on this branch")
+    revision = _clean_revision(source, receipt["revision"])
+    require(worker_merge_bases(source, job["target"]) == [revision],
+            "expected one merge base at the approved task revision")
+    return revision, branch
+
+
 def _start_worker(manifest, job, state, attempt, reason=""):
     if job.get("approved") is not True:
         raise ValueError(f"job {job['name']} is not explicitly approved")
     retry_worker = reason == "retry-worker"
     run_job = job | {"run_name": _attempt_name(job, attempt)} if retry_worker else job
     integration, _docs, _wt, name, run = _paths(manifest, run_job, attempt)
-    if retry_worker:
+    readmit = attempt == 1 and "admission_recovery" in state
+    if readmit:
+        revision, branch = admission_pin(manifest, job, state["admission_recovery"])
+        require(revision == state["revision"], "recovered worker revision changed")
+    elif retry_worker:
         revision, branch = check_worker_retry(manifest, job, state)
     elif reason == "finish-draft":
         if manifest.get("finish_drafts", {}).get(job["name"]) != state["attempt"]:
@@ -413,7 +456,16 @@ def _start_worker(manifest, job, state, attempt, reason=""):
     else:
         pinned = state.get("phase") == "repair" or "checkout_retry_at" in state
         revision = _clean_revision(job["cwd"], state.get("revision") if pinned else None)
-    if (run.exists() or run.is_symlink()) and (retry_worker or "checkout_retry_at" in state or not _run_exists(run)):
+    origin = {}
+    if job.get("plan_recovery"):
+        origin["plan_origin"] = df_plan.checkout(manifest, job, state, revision)
+    if df_plan.pending(state):
+        target = state["plan_repair"].get("integration")
+        if target and _read_git(Path(manifest["integration"]), "rev-parse", "HEAD") != target:
+            raise RuntimeError("plan conflict target changed")
+        manifest = manifest | {"openai_capacity_fallback": False}
+    if (run.exists() or run.is_symlink()) and (
+            readmit or retry_worker or origin or "checkout_retry_at" in state or not _run_exists(run)):
         raise RuntimeError(f"incomplete run reservation; inspect before retrying: {run}")
     if _run_exists(run):
         # A previous tick may have started df-task and stopped before saving state.
@@ -427,7 +479,9 @@ def _start_worker(manifest, job, state, attempt, reason=""):
         model = LUNA
     brief = _repair_brief(run, job, state) if state.get("phase") == "repair" and not retry_worker else None
     command = _worker_command(manifest, job, name, model, brief)
-    if retry_worker:
+    if origin:
+        branch = origin["plan_origin"]["branch"]
+    if readmit or retry_worker or origin:
         command.extend((f"--expected-head={revision}", f"--expected-branch={branch}"))
     handoff = {}
     if directory := manifest.get("_handoff_state_dir"):
@@ -441,7 +495,7 @@ def _start_worker(manifest, job, state, attempt, reason=""):
     except OSError as error:
         raise RuntimeError(f"could not start df-task for {name}: {error}") from error
     return {"phase": "working", "reason": "", "attempt": attempt, "updated": _now(), "revision": revision,
-            "run_name": name, **handoff}
+            "run_name": name, **handoff, **origin}
 
 
 def _handoff_rejection(manifest, state, name):
@@ -460,6 +514,23 @@ def _handoff_rejection(manifest, state, name):
 def _rereview_label(state):
     return (f"{REREVIEW_LABEL}{state['attempt']}"
             if state.get("rereviewed_attempt") == state["attempt"] else "")
+
+
+def _feedback_review(run, name, feedback):
+    """Find the review that supplied the saved feedback, even after a separate pair review."""
+    matches = []
+    for launch in _launches(run, name):
+        end = launch["end"]
+        if not end:
+            continue
+        record = end["launch"]
+        if record.get("role") != "reviewer" or record.get("fallback_reason") or not _review_round(record, ""):
+            continue
+        if any(str(path) == feedback for path in _review_reports(end, record)):
+            matches.append((launch, record))
+    if len(matches) != 1:
+        raise RuntimeError("evidence re-review requires one prior review matching the saved feedback")
+    return matches[0]
 
 
 def _review_evidence(manifest, job, state, name, run, label):
@@ -494,7 +565,10 @@ def _review_evidence(manifest, job, state, name, run, label):
         for folder, task in {(check_run, check_name), (run, name)}:
             if any(item["start"] and not item["end"] for item in _launches(folder, task)):
                 raise RuntimeError("evidence re-review requires all prior launches to have ended")
-        prior, result = _launch_result(check_run, check_name, "reviewer")
+        if not malformed and state.get("feedback"):
+            prior, result = _feedback_review(check_run, check_name, state["feedback"])
+        else:
+            prior, result = _launch_result(check_run, check_name, "reviewer")
         if not _read_only_review(prior, result, ""):
             raise RuntimeError("evidence re-review requires a completed prior read-only review")
         if malformed:
@@ -571,14 +645,18 @@ def _start_review(manifest, job, state, attempt):
             "revision": revision, "run_name": name}
 
 
-def _review_verdict(run, event, record):
+def _review_reports(event, record):
     report = record.get("report")
     candidates = [Path(report)] if isinstance(report, str) else []
     launch = event.get("launch", {})
     log = launch.get("log")
     if isinstance(log, str):
         candidates.append(Path(log).parent / "result.md")
-    for candidate in candidates:
+    return candidates
+
+
+def _review_verdict(run, event, record):
+    for candidate in _review_reports(event, record):
         try:
             content = candidate.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -610,7 +688,7 @@ def advance(manifest, job, state):
         return {}
     if phase in ("ready", "repair"):
         next_attempt = max(1, attempt) if phase == "ready" else attempt + 1
-        if next_attempt > MAX_ATTEMPTS:
+        if not df_plan.pending(state) and (next_attempt > MAX_ATTEMPTS or state.get("plan_repair")):
             return {"phase": "blocked", "reason": "worker retry limit reached", "updated": _now(),
                     "attempt": attempt}
         return _start_worker(manifest, job, state, next_attempt,
@@ -639,6 +717,9 @@ def advance(manifest, job, state):
                 return {"phase": next_phase, "reason": "worker launch timed out without an end event",
                         "updated": _now(), "attempt": attempt}
             return {}
+        if state.get("plan_repair") and (result.get("outcome") != "exited"
+                                         or result.get("returncode", result.get("exit_code", 1)) != 0):
+            return {"phase": "blocked", "reason": "plan recovery worker failed", "updated": _now()}
         if result.get("outcome") == "did-not-start" and _capacity_failure(run, launch["end"]):
             if result.get("model") == SOL and attempt < MAX_ATTEMPTS:
                 return {"phase": "ready", "reason": "capacity-failover", "updated": _now(),
@@ -654,6 +735,8 @@ def advance(manifest, job, state):
                     "revision": state.get("revision", "")}
         try:
             revision = _clean_revision(job["cwd"])
+            if job.get("plan_recovery"):
+                df_plan.checkout(manifest, job, state, revision)
         except (OSError, RuntimeError, ValueError) as error:
             # The worker exit is confirmed even if its checkout disappeared.
             return {"phase": "blocked", "reason": str(error), "updated": _now()}
@@ -662,6 +745,8 @@ def advance(manifest, job, state):
         return {"phase": "check", "reason": "", "updated": _now(), "attempt": attempt, "revision": revision,
                 "run_name": name, "feedback": "", "feedback_run": "", "job_id": ""}
     if phase == "review":
+        if state.get("plan_repair"):
+            manifest = manifest | {"openai_capacity_fallback": False}
         return _start_review(manifest, job, state, attempt)
     if phase == "reviewing":
         label = _rereview_label(state)
@@ -680,7 +765,7 @@ def advance(manifest, job, state):
             _review_evidence(manifest, job, state, name, run, label)
             return {"phase": "stage", "reason": "review PASS", "updated": _now(), "attempt": attempt,
                     "revision": revision, "run_name": name}
-        limit = attempt >= manifest.get("max_attempts", MAX_ATTEMPTS)
+        limit = bool(state.get("plan_repair")) or attempt >= manifest.get("max_attempts", MAX_ATTEMPTS)
         reason = ("evidence re-review requested repair" if label else
                   "review requested repair; retry limit reached" if limit else "review requested repair")
         return {"phase": "blocked" if label or limit else "repair", "reason": reason, "updated": _now(),

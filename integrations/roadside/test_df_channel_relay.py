@@ -1,4 +1,6 @@
 """Exercise the actual Linux wakeup and durable channel delivery contract."""
+from contextlib import ExitStack
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -45,6 +47,48 @@ class RelayTests(unittest.TestCase):
         self.run_hook.assert_called_once()
         self.assertEqual(channel.inbox("project", "lane"), [old, direct, broadcast])
         self.assertEqual(channel.inbox("project", "lane", 2, notice=event["id"]), [direct, broadcast])
+
+    def test_writer_contention_keeps_lane_bound_and_delivers_once(self):
+        def contend(*args):
+            self.send()
+            lock.enter_context(channel._connection("project", write=True))
+            return 300
+
+        def release(delay):
+            self.assertTrue(relay.status("project", "lane")["bound"])
+            if delay >= 0.5:
+                lock.close()
+
+        with ExitStack() as lock, patch.object(channel, "_connection", partial(channel._connection, timeout=0.01)), \
+                patch.object(relay.credit_wait, "process", contend), patch.object(relay.time, "sleep", release), \
+                patch.object(relay, "wait_for_change", side_effect=StopIteration), patch("sys.stderr") as log:
+            with self.assertRaises(StopIteration):
+                relay.run("project", "lane", "/bin/true", {})
+            self.assertEqual(sum("Relay retrying" in str(c) for c in log.write.call_args_list), 1)
+        self.assertIsNone(self.deliver())
+        self.run_hook.assert_called_once()
+
+    def test_writer_after_hook_retries_only_cursor_update(self):
+        relay.subscribe("project", "lane")
+        self.send()
+
+        def hook(*args, **kwargs):
+            lock.enter_context(channel._connection("project", write=True))
+            return self.run_hook.return_value
+
+        self.run_hook.side_effect = hook
+        with ExitStack() as lock, patch.object(channel, "_connection", partial(channel._connection, timeout=0.01)), \
+                patch.object(relay.time, "sleep", lambda delay: lock.close()):
+            self.assertEqual(self.deliver(), 0)
+        self.assertIsNone(relay.status("project", "lane")["pending"])
+        self.assertIsNone(self.deliver())
+        self.run_hook.assert_called_once()
+
+    def test_non_lock_failure_exits(self):
+        with patch.object(relay, "claim", side_effect=channel.ChannelError("store disappeared")), \
+                patch.object(relay.time, "sleep", side_effect=AssertionError):
+            with self.assertRaisesRegex(channel.ChannelError, "store disappeared"):
+                self.deliver()
 
     def test_busy_retries_only_still_unread_messages(self):
         relay.subscribe("project", "lane")

@@ -49,11 +49,11 @@ function dashboard() {
 
 const old = {run: "project", task: "old", name: "Old branch", kind: "Task branch"};
 const earlier = {run: "project", task: "earlier", name: "Earlier work", kind: "Earlier task revision"};
-const rock = {run: "project", task: "rock/start", name: "demo-start", kind: "DF batch member"};
+const rock = {run: "project", task: "rock/start", name: "rock-start", kind: "DF batch member"};
 const roundtrip = {name: "roundtrip", kind: "DF batch member"};
 const foreign = {run: "other", task: "foreign", name: "Foreign task", kind: "Candidate"};
 function job(id, tasks, inherited_tasks = []) {
-  return {id, lane: "a", operation: "test", revision: "1234567890abcdef1234567890abcdef12345678",
+  return {id, lane: "a", operation: "test", revision: "27176b7f262e62e580d657e39f8f7b373392e9c8",
     tasks, inherited_tasks};
 }
 
@@ -78,9 +78,9 @@ test("renders queue owners and collapsed history with project-scoped task links"
   await get("refresh").listeners.click();
   assert.deepEqual(requests, ["/runs/project/api/current-jobs"]);
   const [pin, owners, history] = get("work-build").children;
-  assert.match(pin.textContent, /Lane a · test · 1234567890ab/);
+  assert.match(pin.textContent, /Lane a · test · 27176b7f262e/);
   assert.equal(owners.tag, "ul");
-  assert.deepEqual(owners.children.map(item => item.children[0].textContent), ["demo-start", "roundtrip"]);
+  assert.deepEqual(owners.children.map(item => item.children[0].textContent), ["rock-start", "roundtrip"]);
   const [ownerLink] = owners.children[0].children;
   assert.equal(ownerLink.href, "/runs/project/#task=rock%2Fstart");
   const click = {preventDefault() { this.defaultPrevented = true; }};
@@ -93,7 +93,7 @@ test("renders queue owners and collapsed history with project-scoped task links"
   assert.equal(history.children[0].textContent, "2 inherited task revisions");
   assert.deepEqual(history.children[1].children.map(item => item.children[0].href),
     ["/runs/project/#task=old", "/runs/project/#task=earlier"]);
-  assert.equal(get("work-playtest").children[1].children[0].children[0].textContent, "demo-start");
+  assert.equal(get("work-playtest").children[1].children[0].children[0].textContent, "rock-start");
   assert.equal(get("work-waiting").children[1].textContent, "No current task owner identified.");
   assert.equal(get("work-waiting").children[2].children[0].textContent, "1 inherited task revision");
 

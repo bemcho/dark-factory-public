@@ -43,7 +43,7 @@ ROOT = current_home()
 
 # Rank prefers change count initially and eventually advances jobs by submission time.
 # Fewer than CONSOLIDATE_BELOW changes is a candidate for
-# consolidation: merge the READY branches on one integration branch and run it once.
+# consolidation: merge the READY branches on one integration branch and run it once (user ruling 2026-12-05).
 CONSOLIDATE_BELOW = int(os.environ.get("ROADSIDE_QUEUE_CONSOLIDATE_BELOW", "5"))
 FAILURE = re.compile(r"error(\[E\d+\])?:|FAILED|panicked|\bERROR\b")
 ADMIN = {"status", "wait", "watch", "cancel", "log", "_run", "_finish", "list", "queue", "prune",

@@ -1,4 +1,5 @@
 """Shared validation for integration recovery and repair admission."""
+import math
 import re
 import time
 from pathlib import Path
@@ -10,7 +11,8 @@ from dark_factory.queue_lanes import current_home, lane_homes
 from dark_factory.state import require
 
 
-def failed_stage_receipt(manifest, state, owner, ident):
+def failed_stage_receipt(manifest, state, owner, ident, *, allow_cancelled=False):
+    require(isinstance(ident, str) and re.fullmatch(r"[a-f0-9]{32}", ident), "invalid pwq receipt ID")
     record = state["jobs"][owner]
     checkout = manifest["integration"]
     batch = "stage_batch" in state
@@ -34,11 +36,24 @@ def failed_stage_receipt(manifest, state, owner, ident):
     records = [path for path in paths if path.is_file()]
     require(len(records) == 1, "expected one local pwq receipt for the supplied ID")
     receipt = flow.read_json(records[0])
-    expected = dict(id=ident, state="failed", kind=phases[index], revision=record["revision"], checkout=checkout)
+    expected = dict(id=ident, kind=phases[index], revision=record["revision"], checkout=checkout)
     require(isinstance(receipt, dict) and all(receipt.get(key) == value for key, value in expected.items()),
             "pwq receipt does not match the failed integration phase, revision and checkout")
+    result = receipt.get("state")
+    if allow_cancelled and result == "interrupted" and receipt.get("error") == "cancelled":
+        canonical_pwq(manifest)
+        require(batch and phases[index] == "test", "only a cancelled batch test can use stage repair")
+        checks = state["stage_batch"]["checks"]
+        ended = receipt.get("ended")
+        require(index < len(checks) and checks[index].get("submission_key") == ident
+                and checks[index].get("queue_home") == str(records[0].parent.parent)
+                and receipt.get("submission_key") == ident and receipt.get("resource_group") == state["group"]
+                and type(ended) in (int, float) and 0 < ended < math.inf,
+                "cancelled batch test does not match the saved queue submission and terminal receipt")
+    else:
+        require(result == "failed", "pwq receipt does not match the failed integration phase, revision and checkout")
     # Match the reason written by df_stage._poll to rule out other ways of blocking.
-    require(blocked_reason == f"pwq failed: {receipt.get('error', '')}".strip(),
+    require(blocked_reason == f"pwq {result}: {receipt.get('error', '')}".strip(),
             "flow block reason does not match the pwq failure")
     return receipt
 
@@ -82,13 +97,13 @@ def merge_parents(checkout, revision):
     return parents[1:]
 
 
-def validate_batch_failure(state, batch, owner, ident):
+def validate_batch_failure(state, batch, owner, ident, failure_state):
     lead = state["jobs"][owner]
     for name in batch["members"]:
         require(state["jobs"][name]["reason"] == lead["reason"],
                 f"{name}: batch block reason differs from its owner")
     receipt_error = failed_batch_receipt_error(batch["checks"], state["stage_phases"], lead["phase_index"],
-                                               batch["head"], ident)
+                                               batch["head"], ident, failure_state)
     require(not receipt_error, receipt_error)
 
 
@@ -114,16 +129,16 @@ def batch_merge_chain(state, batch, checkout, owner):
     return deltas
 
 
-def validate_batch(manifest, state, batch, checkout, owner, ident):
+def validate_batch(manifest, state, batch, checkout, owner, ident, failure_state="failed"):
     for name in batch["members"]:
         approved_job(manifest, state, name, state["jobs"][name])
     batch_merge_chain(state, batch, checkout, owner)
-    validate_batch_failure(state, batch, owner, ident)
+    validate_batch_failure(state, batch, owner, ident, failure_state)
 
 
-def failed_stage_merge_pins(manifest, state, checkout, owner, ident):
+def failed_stage_merge_pins(manifest, state, checkout, owner, ident, failure_state):
     if batch := state.get("stage_batch"):
-        validate_batch(manifest, state, batch, checkout, owner, ident)
+        validate_batch(manifest, state, batch, checkout, owner, ident, failure_state)
         return batch["members"], batch["base"], None
     record = state["jobs"][owner]
     revision = record["revision"]
@@ -172,8 +187,10 @@ def validate_repair_resume(manifest, state, batch, name):
             require(previous["members"] == members[:index] and previous["base"] == batch["base"],
                     "repair batch prefix changed")
             failed["stage_batch"] = previous
-            validate_batch(manifest, failed, previous, Path(manifest["integration"]), owner, ident)
-        require(failed_stage_receipt(manifest, failed, owner, ident) == receipt, "repair receipt changed")
+        require(failed_stage_receipt(manifest, failed, owner, ident, allow_cancelled=True) == receipt,
+                "repair receipt changed")
+        if previous is not None:
+            validate_batch(manifest, failed, previous, Path(manifest["integration"]), owner, ident, receipt["state"])
 
 
 def repair_revision(job, record, checkout, head):
@@ -247,7 +264,8 @@ def resume_dependency_block(scheduler, manifest, owner, repair, ident, reason):
     state["jobs"] = updated
 
 
-def prepare_stage_repair(scheduler, manifest, owner, repair, ident, reason, *, follow_up=False, resume=False):
+def prepare_stage_repair(scheduler, manifest, owner, repair, ident, reason, *, follow_up=False, resume=False,
+                         allow_cancelled=False):
     """Prepare a pinned repair while the caller owns the flow controller lock."""
     require(owner != repair, "repair must be a distinct job")
     require(re.fullmatch(r"[a-f0-9]{32}", ident), "invalid pwq receipt ID")
@@ -275,7 +293,7 @@ def prepare_stage_repair(scheduler, manifest, owner, repair, ident, reason, *, f
     revision = record["revision"]
     require(GIT_OBJECT_ID.fullmatch(revision), "failed integration revision must be a full Git commit hash")
     checkout = Path(manifest["integration"])
-    receipt = None if resume else failed_stage_receipt(manifest, state, owner, ident)
+    receipt = None if resume else failed_stage_receipt(manifest, state, owner, ident, allow_cancelled=allow_cancelled)
     index = record["phase_index"]
     canonical_pwq(manifest)
 
@@ -300,13 +318,16 @@ def prepare_stage_repair(scheduler, manifest, owner, repair, ident, reason, *, f
         if resume:
             repair_revision(job, candidate, checkout, revision)
             return resume_dependency_block(scheduler, manifest, owner, repair, ident, reason)
-        members, base, reviewed = failed_stage_merge_pins(manifest, state, checkout, owner, ident)
+        members, base, reviewed = failed_stage_merge_pins(manifest, state, checkout, owner, ident, receipt["state"])
         if follow_up:
             history = follow_up_history(state, record, batch, ident, revision)
         fix = repair_revision(job, candidate, checkout, revision)
         require(flow.read_manifest(scheduler.manifest_path) == manifest, "manifest changed during repair validation")
         require(_git(checkout, "rev-parse", "HEAD") == revision,
                 "integration checkout moved from the failed revision")
+        if receipt["state"] == "interrupted":
+            require(failed_stage_receipt(manifest, state, owner, ident, allow_cancelled=True) == receipt,
+                    "cancelled batch test receipt changed during repair validation")
 
         now = int(time.time())
         evidence = dict(receipt=receipt, blocked_reason=record["reason"], reason=reason,

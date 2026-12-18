@@ -325,7 +325,7 @@ function renderOperatorVerdict(state, id) {
   const attempt = task?.attempts.at(-1);
   const identity = attempt?.candidate?.identity || null;
   const promoted = task?.receipt?.promoted_identity || null;
-  const next = attempt && !["pending", "ready", "cancelled"].includes(task.status) && task.current_attempt === attempt.attempt_id ? {
+  const next = attempt && !["pending", "ready", "cancelled", "completed"].includes(task.status) && task.current_attempt === attempt.attempt_id ? {
     task_id: id, attempt_id: attempt.attempt_id, identity,
     promoted_identity: promoted, task_status: task.status,
   } : null;

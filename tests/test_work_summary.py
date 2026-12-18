@@ -210,7 +210,7 @@ class LiveJobsTests(unittest.TestCase):
         pinned = self.commit("Integration pin")
         task = dict(id="old-branch", name="Old branch", status="running",
                     git=dict(self.delivery, branch="old-branch", candidate=None))
-        member = dict(task, id="demo-start-retry-2", name="Demo City", git=dict(task["git"], candidate=old))
+        member = dict(task, id="rock-start-retry-2", name="Rock City", git=dict(task["git"], candidate=old))
         run = dict(id="game", project_group={"id": "demogame"}, tasks=[task, member])
         other = dict(run, id="other", project_group={"id": "other"})
         catalog = {"runs": [run, other]}
@@ -219,14 +219,14 @@ class LiveJobsTests(unittest.TestCase):
         path = self.queue / ident / "job.json"
         path.parent.mkdir(parents=True)
         job = dict(id=ident, unit=unit, common=str(self.repo / ".git"), revision=pinned)
-        pin = dict(phase="verifying", job_id=ident, revision=pinned, run_name="demo-start-retry-2")
-        jobs = {"demo-start": pin, "roundtrip": {"phase": "verify", "revision": old},
+        pin = dict(phase="verifying", job_id=ident, revision=pinned, run_name="rock-start-retry-2")
+        jobs = {"rock-start": pin, "roundtrip": {"phase": "verify", "revision": old},
                 "past": dict(pin, phase="verified"), "wrong-revision": dict(pin, revision=old)}
-        stage_batch = dict(members=["demo-start", "roundtrip"], head=pinned, merged=2)
+        stage_batch = dict(members=["rock-start", "roundtrip"], head=pinned, merged=2)
         folder = self.state_home / "dark-factory" / "flows"
         state = folder / "demogame" / "state.json"
         state.parent.mkdir(parents=True)
-        state.write_text(json.dumps(dict(group="demogame", jobs=jobs, stage_owner="demo-start",
+        state.write_text(json.dumps(dict(group="demogame", jobs=jobs, stage_owner="rock-start",
                                          stage_batch=stage_batch, history='x' * (1024 * 1024))))
         wrong_project = folder / "other" / "state.json"
         wrong_project.parent.mkdir()
@@ -238,19 +238,19 @@ class LiveJobsTests(unittest.TestCase):
                 path.write_text(json.dumps(dict(job, kind=operation, state=status) | extra))
                 view = current_jobs(catalog, self.queue, lambda: {unit}, run_id="game")
                 summary, = view[lane]
-                self.assertEqual(summary["flow_task"], "demo-start")
+                self.assertEqual(summary["flow_task"], "rock-start")
                 self.assertEqual([(row["name"], row.get("task"), row.get("run"), row["kind"])
                                   for row in summary["tasks"]], [
-                    ("demo-start", "demo-start-retry-2", "game", "DF batch member"),
+                    ("rock-start", "rock-start-retry-2", "game", "DF batch member"),
                     ("roundtrip", None, None, "DF batch member")])
                 self.assertEqual([(row["task"], row["kind"]) for row in summary["inherited_tasks"]],
                                  [("old-branch", "Task branch")])
         for invalid_batch in (dict(stage_batch, merged=1), dict(stage_batch, head=old)):
-            state.write_text(json.dumps(dict(group="demogame", jobs=jobs, stage_owner="demo-start",
+            state.write_text(json.dumps(dict(group="demogame", jobs=jobs, stage_owner="rock-start",
                                              stage_batch=invalid_batch)))
             summary, = current_jobs(catalog, self.queue, lambda: {unit}, run_id="game")["playtest"]
             self.assertEqual([(row["name"], row["kind"]) for row in summary["tasks"]],
-                             [("demo-start", "DF task")])
+                             [("rock-start", "DF task")])
         pin["revision"] = old
         state.write_text(json.dumps(dict(group="demogame", jobs=jobs)))
         summary, = current_jobs(catalog, self.queue, lambda: {unit}, run_id="game")["playtest"]
@@ -361,7 +361,7 @@ class LiveJobsTests(unittest.TestCase):
         folder = (home or self.queue) / (digit * 32)
         folder.mkdir(parents=True)
         if keep is None:
-            keep = ["target/playtest/demo-headless", "target/playtest/demogame"]
+            keep = ["target/playtest/af-headless", "target/playtest/demogame"]
         data = dict(id=folder.name, common=str((repo or self.repo) / ".git"), revision=self.base,
                     state="passed", ended=ended, kind="build", driver="commands",
                     phases={"build": {"keep": keep, "run": ["unexpected command from metadata"]}})
@@ -536,7 +536,7 @@ class LiveJobsTests(unittest.TestCase):
         verified = self.binary_job("2", 30, repo=repo, home=second, revision="2" * 40)
         newer = self.binary_job("3", 40, repo=repo, revision="3" * 40)
         failed = self.binary_job("4", 50, repo=repo, state="failed")
-        for binary in (old, verified, newer, failed, verified.with_name("demo-headless")):
+        for binary in (old, verified, newer, failed, verified.with_name("af-headless")):
             self.executable(binary)
         self.binary_job("5", 60, repo=repo, kind="verify")
         self.binary_job("6", 55, repo=repo, kind="verify", revision="2" * 40)
@@ -690,8 +690,8 @@ class LiveJobsTests(unittest.TestCase):
         self.executable(nonexecutable)
         nonexecutable.chmod(0o644)
         self.binary_job("6", 60).mkdir(parents=True)
-        self.binary_job("7", 70, keep=["target/playtest/demo-headless"])
-        self.executable(self.queue / ("7" * 32) / "out/target/playtest/demo-headless")
+        self.binary_job("7", 70, keep=["target/playtest/af-headless"])
+        self.executable(self.queue / ("7" * 32) / "out/target/playtest/af-headless")
         self.binary_job("8", 80, out=str(self.repo), binary=str(outside))
         self.assertIsNone(current_jobs(catalog, self.queue, lambda: set(), run_id="game")["latest_binary"])
 

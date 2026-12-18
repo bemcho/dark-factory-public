@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""End one held, reviewed job whose exact commit was verified and delivered inside another job."""
+import argparse
+import json
+from pathlib import Path
+import sys
+import time
+
+sys.dont_write_bytecode = True
+
+from df_held_review import HeldJob, SavedReview, require_full_pins  # noqa: E402
+from df_stage import BUILTIN_DRIVERS, _ancestor  # noqa: E402
+from dark_factory.promotion import GIT_OBJECT_ID  # noqa: E402
+from dark_factory.state import require  # noqa: E402
+from dark_factory.work_queue import JOB_ID, local_json  # noqa: E402
+
+
+def require_no_integration_repair(held):
+    require(not held.job.get("repair_for"), "integration repairs end through included_repairs")
+    for job in held.manifest["jobs"]:
+        require(job.get("repair_for") != held.name, f"{job['name']} is an integration repair for {held.name}")
+
+
+def require_proves_head(receipt, directory, **expected):
+    """Demand a passed run of a built-in driver that is recorded in its own directory, as for a branch check."""
+    log = directory / "run.log"
+    expected.update(state="passed", exit_code=0, job=str(directory), log=str(log))
+    unproven = f"verify receipt {directory.name} does not prove the verified head"
+    for field, value in expected.items():
+        found = receipt.get(field)
+        require(type(found) is type(value) and found == value, f"{unproven}: {field} is {found!r}")
+    require(receipt.get("driver") in BUILTIN_DRIVERS, f"{unproven}: driver is {receipt.get('driver')!r}")
+    require(not receipt.get("args"), f"{unproven}: args is {receipt.get('args')!r}")
+    require(log.is_file(), f"{unproven}: run.log is missing")
+
+
+def passed_verify(saved, head, ident):
+    """Return the one passed verify receipt of this repository for exactly the given head."""
+    paths = [path for home in saved.homes if (path := home / ident / "job.json").is_file()]
+    require(len(paths) == 1, f"missing or ambiguous verify receipt {ident}")
+    receipt = local_json(paths[0]) or {}
+    require_proves_head(receipt, paths[0].parent, id=ident, kind="verify", revision=head,
+                        common=str(saved.repository))
+    return dict(id=ident, receipt=str(paths[0]), group=receipt.get("resource_group"),
+                branch=receipt.get("checkout_branch"))
+
+
+def require_delivered(saved, head):
+    """Prove by ancestry that the head holds the candidate and that main and this lane hold the head."""
+    integration = saved.held.integration
+    for older, newer, message in (
+        (saved.held.revision, head, "candidate commit is not an ancestor of the verified head"),
+        (head, saved.main, "verified head is not an ancestor of local main"),
+        (head, saved.integration_head, "verified head is not an ancestor of the integration branch"),
+    ):
+        require(newer and _ancestor(integration, older, newer), message)
+
+
+def prove_included(saved, lock_fds, head, verify_id):
+    saved.match_assignment()
+    require_delivered(saved, head)
+    review = saved.prove_reviewed_and_idle(lock_fds)
+    saved.require_review_of_revision()
+    verify = passed_verify(saved, head, verify_id)
+    saved.require_unchanged(review, "release")
+    return dict(saved.pins(), verified_head=head, verify=verify, main=saved.main, **saved.evidence(review))
+
+
+def preview(held, head, verify_id):
+    with held.preview_locks() as lock_fds:
+        return dict(prove_included(SavedReview(held), lock_fds, head, verify_id), status="ready")
+
+
+def release(held, head, verify_id):
+    with held.apply_locks() as lock_fds:
+        saved = SavedReview(held)
+        evidence = prove_included(saved, lock_fds, head, verify_id)
+        now = int(time.time())
+        # No merge_revision or integration_checks: this job was never merged or verified by itself.
+        saved.end(phase="verified", reason="", updated=now, revision=head, reviewed_revision=held.revision,
+                  inclusion_revision=head, candidate_check_id=held.check, job_id="",
+                  inclusion=dict(evidence, time=now, previous_updated=saved.row["updated"]))
+    return dict(evidence, status="released")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--job", required=True)
+    parser.add_argument("--attempt", required=True, type=int)
+    parser.add_argument("--revision", required=True, help="full reviewed commit of the job")
+    parser.add_argument("--check", required=True, help="passing branch check receipt ID")
+    parser.add_argument("--verified-head", required=True, help="full verified commit that contains the job's commit")
+    parser.add_argument("--verify", required=True, help="passed verify receipt ID of exactly that head")
+    parser.add_argument("--apply", action="store_true", help="end the job with the lane controller stopped")
+    args = parser.parse_args()
+    act = release if args.apply else preview
+    try:
+        require(GIT_OBJECT_ID.fullmatch(args.verified_head) and JOB_ID.fullmatch(args.verify),
+                "expected a full verified head and a queue verify ID")
+        require_full_pins(args.job, args.attempt, args.revision, args.check)
+        held = HeldJob(args.manifest, args.job, args.attempt, args.revision, args.check)
+        require_no_integration_repair(held)
+        held.require_no_recovery_authorization()
+        result = act(held, args.verified_head, args.verify)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as error:
+        print(f"df-release-included: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

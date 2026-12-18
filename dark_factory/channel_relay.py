@@ -5,9 +5,11 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import select
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -47,6 +49,32 @@ def status(project, lane):
         except ConnectionRefusedError:
             pass
     return result
+
+
+def stage_notice(project, lane, pins, since):
+    """Find the latest pinned coordinator notice covered by an ack or settled cursor."""
+    with channel._connection(project) as db:
+        if db is None:
+            return None
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        relay = None
+        if "relay" in tables:
+            relay = db.execute("SELECT through, pending FROM relay WHERE lane=?", (lane,)).fetchone()
+        # Structured clearances have their own launch tracking and reminders.
+        direct = "AND NOT EXISTS (SELECT 1 FROM clearances c WHERE c.id=m.id)" if "clearances" in tables else ""
+        rows = db.execute(f"""SELECT m.id, m.seq, m.text, m.created, m.sender,
+            EXISTS (SELECT 1 FROM acknowledgements a WHERE a.message=m.seq AND a.lane=m.recipient)
+            FROM messages m WHERE m.sender GLOB 'DF-orc-[0-9]*' AND m.recipient=? AND m.created>=? {direct}
+            ORDER BY m.seq DESC""", (lane, since))
+        for ident, seq, text, created, sender, acknowledged in rows:
+            if not re.fullmatch(r"DF-orc-[1-9][0-9]*", sender):
+                continue
+            if pins.isdisjoint(re.findall(r"\b[0-9a-f]{32}\b", text)):
+                continue
+            if acknowledged or (relay and not relay["pending"] and seq <= relay["through"]):
+                return dict(id=ident, created=created, acknowledged=bool(acknowledged))
+            break
+    return None
 
 
 LEAD_QUESTION = "Which dedicated session should serve as DF-orc-1?"
@@ -126,8 +154,32 @@ def claim(project, lane, *, requests_only=False):
         return through, dict(event=kind, project=project, lane=lane, id=ident, count=count)
 
 
+def _retry_busy(operation, *args, **kwargs):
+    """Retry a single database transaction while retaining the lane socket."""
+    delay = 0.25
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except channel.ChannelError as error:
+            cause = error.__cause__
+            if not isinstance(cause, sqlite3.OperationalError) or (
+                    getattr(cause, "sqlite_errorcode", 0) & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            if delay == 0.25:
+                print(f"Relay retrying {operation.__name__}: {error}", file=sys.stderr, flush=True)
+        time.sleep(delay)
+        delay = min(5, delay * 2)
+
+
+def _finish(project, lane, ident, rewind):
+    # A busy commit must never cause another hook invocation.
+    with channel._connection(project, write=True) as db:
+        db.execute("""UPDATE relay SET pending = NULL, through = coalesce(?, through)
+                      WHERE lane = ? AND pending = ?""", (rewind, lane, ident))
+
+
 def deliver(project, lane, hook, env, *, requests_only=False):
-    batch = claim(project, lane, requests_only=requests_only)
+    batch = _retry_busy(claim, project, lane, requests_only=requests_only)
     if batch is None:
         return
     through, event = batch
@@ -139,10 +191,7 @@ def deliver(project, lane, hook, env, *, requests_only=False):
     except subprocess.TimeoutExpired:
         code = 2
     if code in (0, 75):
-        with channel._connection(project, write=True) as db:
-            db.execute("""UPDATE relay SET pending = NULL, through = coalesce(?, through)
-                          WHERE lane = ? AND pending = ?""",
-                       (through if code == 75 else None, lane, event["id"]))
+        _retry_busy(_finish, project, lane, event["id"], through if code == 75 else None)
     else:
         print(f"Delivery uncertain for {event['id']}. Inspect the inbox and acknowledge after handling.",
               file=sys.stderr, flush=True)
@@ -196,7 +245,7 @@ def run(project, lane, hook, env, *, requests_only=False):
             owner.bind(_address(project, lane))
         except OSError as error:
             raise channel.ChannelError(f"cannot bind relay for {project}/{lane}: {error}") from error
-        subscribe(project, lane, requests_only=requests_only)
+        _retry_busy(subscribe, project, lane, requests_only=requests_only)
         with watch(project) as fd:
             listen(project, lane, hook, env, fd, requests_only=requests_only)
 
@@ -204,7 +253,7 @@ def run(project, lane, hook, env, *, requests_only=False):
 def listen(project, lane, hook, env, fd, *, requests_only=False):
     print(f"Listening for {project}/{lane}", flush=True)
     while True:
-        timeout = credit_wait.process(project)
+        timeout = _retry_busy(credit_wait.process, project)
         code = deliver(project, lane, hook, env, requests_only=requests_only)
         if code == 75:
             time.sleep(30)  # Only an explicitly rejected delivery can retry.

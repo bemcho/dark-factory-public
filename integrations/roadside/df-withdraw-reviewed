@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Withdraw one held, reviewed, unstaged candidate after its owner cancels it."""
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+
+import df_flow as flow  # noqa: E402
+from df_held_review import HeldJob, SavedReview, require_full_pins  # noqa: E402
+from df_stage import _ancestor  # noqa: E402
+from dark_factory.state import require  # noqa: E402
+
+
+def require_unreferenced(jobs, name):
+    for job in jobs:
+        require(name not in job.get("depends_on", []) and job.get("repair_for") != name,
+                f"{job['name']} references {name} as a dependency or repair owner")
+
+
+def require_no_peer_dependencies(manifest_path, manifest, peers, name):
+    project, lane = flow.df_heartbeat.channel_address(manifest["group"], manifest)
+    if not manifest.get("lane"):
+        return
+    ref = f"{lane}/{name}"
+    prefix = f"{project}-"
+    for group, state in peers:
+        if not group.startswith(prefix) or not flow.LANE.fullmatch(group.removeprefix(prefix)):
+            continue
+        pins = [record.get("spec", {}).get("requires_verified", {}) for record in state["jobs"].values()]
+        edges = [edge for entries in state.get("upstream", {}).values() for edge in entries]
+        require(not any(ref in pin for pin in pins) and not any(edge["source"] == ref for edge in edges),
+                f"{group} has a saved downstream reference to {ref}")
+
+    # Also check manifests that have been written but have not yet been loaded by a peer.
+    sibling = re.compile(rf"{re.escape(project)}-(agent[1-9][0-9]*)-flow\.json")
+    sources = {}
+    for path in manifest_path.parent.iterdir():
+        if not (match := sibling.fullmatch(path.name)) or match[1] == lane:
+            continue
+        sources[path] = path.read_bytes()
+        peer = flow.read_manifest(path)
+        require(peer.get("lane") == match[1] and peer["group"] == f"{project}-{match[1]}",
+                f"sibling manifest does not match its lane: {path}")
+        require(not any(ref in job.get("requires_verified", {}) for job in peer["jobs"]),
+                f"{peer['group']} has a downstream reference to {ref}")
+    require(all(path.read_bytes() == raw for path, raw in sources.items()),
+            "a sibling manifest changed during withdrawal validation")
+
+
+def withdraw(manifest_path, name, attempt, revision, check, reason, *, apply=False):
+    require_full_pins(name, attempt, revision, check)
+    require(flow.printable(reason) and reason.strip(), "provide the recorded owner cancellation reason")
+    held = HeldJob(manifest_path, name, attempt, revision, check)
+    job, manifest = held.job, held.manifest
+    require(not (job["depends_on"] or job.get("requires_verified") or job.get("repair_for")
+                 or job.get("plan_recovery")), "dependent jobs and repairs cannot be withdrawn")
+    require_unreferenced(manifest["jobs"], name)
+    links = manifest.get("superseded_by", {})
+    require(name not in links and name not in links.values(), "job has a manifest supersession reference")
+    held.require_no_recovery_authorization()
+
+    with (held.apply_locks() if apply else held.preview_locks()) as lock_fds:
+        saved = SavedReview(held)
+        require_unreferenced([dict(entry.get("spec", {}), name=label)
+                              for label, entry in saved.state["jobs"].items()], name)
+        saved.match_assignment()
+        require(not any(_ancestor(held.integration, revision, tip)
+                        for tip in {saved.integration_head, saved.main} - {""}),
+                "candidate is already integrated")
+        review = saved.prove_reviewed_and_idle(lock_fds)
+        require_no_peer_dependencies(manifest_path, manifest, saved.peers(), name)
+        saved.require_unchanged(review, "withdrawal")
+        report = dict(saved.pins(), reason=reason, **saved.evidence(review))
+        if apply:
+            now = int(time.time())
+            saved.end(phase="blocked", reason="owner withdrew reviewed candidate", updated=now,
+                      withdrawal=dict(report, time=now, previous_updated=saved.row["updated"]))
+    return dict(report, status="withdrawn" if apply else "ready")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--job", required=True)
+    parser.add_argument("--attempt", required=True, type=int)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--check", required=True, help="passing branch check receipt ID")
+    parser.add_argument("--reason", required=True, help="recorded owner cancellation and disposition")
+    parser.add_argument("--apply", action="store_true", help="withdraw with the lane controller stopped")
+    args = parser.parse_args()
+    try:
+        result = withdraw(args.manifest, args.job, args.attempt, args.revision, args.check, args.reason,
+                          apply=args.apply)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as error:
+        print(f"df-withdraw-reviewed: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

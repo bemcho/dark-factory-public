@@ -94,17 +94,25 @@ def telemetry(remaining):
     return None
 
 
-def enough_ram(gib, remaining):
-    return probe(["awk", "-v", f"minimum={gib * 1024 * 1024}",
-                  "/^MemAvailable:/ {ok = $2 >= minimum} END {exit !ok}",
-                  "/proc/meminfo"], remaining).returncode == 0
+def ram_blocker(active, reserved, remaining):
+    result = probe(["awk", '/^MemAvailable:/ && $3 == "kB" {print $2}', "/proc/meminfo"], remaining)
+    value = result.stdout.strip()
+    if result.returncode or not value.isdecimal():
+        raise ValueError("GPU slot unavailable: cannot measure MemAvailable in /proc/meminfo")
+    available = int(value) / (1024 * 1024)
+    required = (PARALLEL_RAM_GIB if active else MIN_RAM_GIB) + reserved
+    if available < required:
+        detail = f" including {reserved:g} GiB reserved by other groups" if reserved else ""
+        return f"insufficient RAM: {available:.2f} GiB available, {required:g} GiB required{detail}"
+    return None
 
 
-def check_single_walk(remaining, *, ram_checked=False):
+def check_single_walk(remaining):
     game = probe(["pgrep", "-x", "roadside-picnic"], remaining)
-    if game.returncode != 1 or not (ram_checked or enough_ram(MIN_RAM_GIB, remaining)):
-        raise ValueError(f"GPU slot unavailable: another game is running or less than "
-                         f"{MIN_RAM_GIB} GiB RAM is available")
+    if game.returncode == 0:
+        raise ValueError("GPU slot unavailable: unmanaged roadside-picnic is running")
+    if game.returncode != 1:
+        raise ValueError(f"GPU slot unavailable: process check failed (pgrep exited {game.returncode})")
 
 
 def warmed_up(active):
@@ -200,19 +208,19 @@ def admit(remaining, legacy, slots, min_walk_vram, identity, *, slot_limit=None)
             if serial or (free_slots and not full and warmed_up(active)):
                 gpu_held = holds.get("vram_gb", 0) or holds.get("gpu_percent", 0)
                 sample = telemetry(remaining) if gpu_held or not serial else None
-                blocker = reservation_blocker(holds, sample, len(active), remaining, min_walk_vram)
+                blocker = gpu_reservation_blocker(holds, sample, len(active), min_walk_vram)
                 if not blocker:
-                    ram_checked = bool(holds.get("ram_gb", 0))
                     if not serial and sample is None:
                         print("GPU telemetry unavailable; waiting for an exclusive walk slot",
                               file=sys.stderr, flush=True)
                         serial = True
                         continue
                     if not active:
-                        check_single_walk(remaining, ram_checked=ram_checked)
-                    headroom = serial or not active or has_headroom(
-                        sample, len(active), remaining, min_walk_vram, ram_checked=ram_checked)
-                    if headroom and (serial or not legacy_writer_waiting(identity)):
+                        check_single_walk(remaining)
+                    headroom = not active or has_gpu_headroom(sample, len(active), min_walk_vram)
+                    if headroom:
+                        blocker = ram_blocker(len(active), holds.get("ram_gb", 0), remaining)
+                    if headroom and not blocker and (serial or not legacy_writer_waiting(identity)):
                         # Probes can be slow. Revalidate under the publication
                         # lock and keep only the actual claim inside it.
                         with admission_holds(group, Path.cwd()) as current:
@@ -233,9 +241,11 @@ def admit(remaining, legacy, slots, min_walk_vram, identity, *, slot_limit=None)
         finally:
             if admitted is None:
                 fcntl.flock(legacy, fcntl.LOCK_UN)
-        if blocker and blocker != last_blocker:
+        # Small changes to MemAvailable should not produce a line every poll.
+        reason = "RAM" if blocker and blocker.startswith("insufficient RAM:") else blocker
+        if reason and reason != last_blocker:
             print(f"waiting for GPU slot: {blocker}", file=sys.stderr, flush=True)
-            last_blocker = blocker
+        last_blocker = reason
         if full:
             wait_for_slot(slots, slot_limit, remaining)
         else:
@@ -248,10 +258,9 @@ def walk_vram_needed(sample, active, min_walk_vram):
     return max(min_walk_vram, measured) + VRAM_RESERVE_MIB
 
 
-def reservation_blocker(holds, sample, active, remaining, min_walk_vram):
+def gpu_reservation_blocker(holds, sample, active, min_walk_vram):
     vram = holds.get("vram_gb", 0)
     gpu = holds.get("gpu_percent", 0)
-    ram = holds.get("ram_gb", 0)
     if vram or gpu:
         if sample is None:
             return "GPU telemetry unavailable with foreign VRAM or GPU compute reservations"
@@ -260,17 +269,12 @@ def reservation_blocker(holds, sample, active, remaining, min_walk_vram):
             return f"insufficient VRAM with {vram:g} GiB reserved by other groups"
         if gpu and utilization + gpu >= GPU_TARGET:
             return f"insufficient GPU compute headroom with {gpu:g}% reserved by other groups"
-    if ram:
-        minimum = PARALLEL_RAM_GIB if active else MIN_RAM_GIB
-        if not enough_ram(minimum + ram, remaining):
-            return f"insufficient RAM with {ram:g} GiB reserved by other groups"
     return None
 
 
-def has_headroom(sample, active, remaining, min_walk_vram, *, ram_checked=False):
+def has_gpu_headroom(sample, active, min_walk_vram):
     utilization, free, _ = sample
-    return (utilization < GPU_TARGET and free >= walk_vram_needed(sample, active, min_walk_vram)
-            and (ram_checked or enough_ram(PARALLEL_RAM_GIB, remaining)))
+    return utilization < GPU_TARGET and free >= walk_vram_needed(sample, active, min_walk_vram)
 
 
 def main(timeout, parent, lock_path, legacy, command_walk, slot_limit, *slots):

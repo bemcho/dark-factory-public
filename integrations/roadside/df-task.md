@@ -34,6 +34,14 @@ delivery base. Repeat `--check` to name the required acceptance evidence.
 Without that flag the single check is `review`. Queue submission and delivery
 remain separate operations. Delivery requires explicit approval.
 
+Repeat `--write-scope PATH` to declare the repository-relative files or directories
+the run writes. Flow jobs on other files can then start beside it. The start is
+refused, also under `--dry-run`, if it conflicts with an active flow lease or another
+declared run. Without the option it is refused while either one has a declared scope in
+the same repository. If a competing start wins between the first check and the claim,
+the unclaimed run folder stays, so use a new name. See
+[standalone write scopes](df-flow-admission.md#standalone-write-scopes).
+
 The default worker is Codex with `gpt-6.2-sol` at `high` effort. You can
 override `--model` or `--effort`, or select a launcher worker explicitly
 with `--runtime claude` (Sonnet at high) or `--runtime pi` (DeepSeek Flash

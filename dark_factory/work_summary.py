@@ -6,7 +6,7 @@ from .promotion import _git
 
 
 def rework_reasons(task):
-    if task["status"] == "cancelled" or not task["attempts"]:
+    if task["status"] in ("cancelled", "completed") or not task["attempts"]:
         return []
     reasons = [task["rework_request"]] if task.get("rework_request") else []
     attempts = task["attempts"]

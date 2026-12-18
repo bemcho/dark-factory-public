@@ -20,6 +20,13 @@
 .assignment-phase[data-phase="waiting"] { color: light-dark(#805408, #f4ce81); }
 .assignment-phase[data-phase="blocked"], .assignment-conflict { color: light-dark(#9e352d, #ffaaa0); }
 .assignment-conflict { font-weight: 700; }
+.assignment-activity { border-inline-start: .2rem solid var(--accent); margin-block: .6rem; padding-inline-start: .6rem; }
+.assignment-activity h4 { margin: 0; font-size: .9rem; }
+.assignment-activity ul { list-style: none; margin: 0; padding: 0; }
+.assignment-activity li { margin-block-start: .4rem; }
+.assignment-activity .task-meta { display: block; }
+.assignment-activity .assignment-activity-note { font-size: .9rem; margin-block-start: .1rem; white-space: pre-wrap; }
+.assignment-activity [data-phase="planned"] { color: light-dark(#214f8b, #a4d1ff); }
 #roadside-job-list { display: grid; gap: .8rem; }
 .queue-card { border: 1px solid var(--line); border-radius: .5rem; padding: .85rem; }
 .queue-card-heading { display: flex; align-items: baseline; justify-content: space-between; gap: .7rem; margin-bottom: .65rem; }

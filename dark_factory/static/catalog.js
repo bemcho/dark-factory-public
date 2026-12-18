@@ -132,7 +132,7 @@
   function hasOpenDelivery(run) {
     return run.tasks?.some(task => typeof task.id === "string" && task.id.startsWith("merge-lanes-") &&
       ["main", "master"].includes(task.git?.target_branch) && task.status &&
-      task.status !== "delivered" && task.status !== "cancelled");
+      !["delivered", "completed", "cancelled"].includes(task.status));
   }
 
   function renderRunLists(list, runs, selectedFilter, activity, pinned) {
@@ -147,7 +147,11 @@
     const visible = runs.filter(visibleRun);
     if (pinned) visible.sort((a, b) => Number(hasOpenDelivery(b)) - Number(hasOpenDelivery(a)));
     renderCards(list, visible, activity);
-    if (!list.children.length) list.append(element("p", "No runs in this category.", "empty"));
+    if (!list.children.length) {
+      const hasWaiting = pinned && selectedFilter === "active" && runs.some(run => matches(run, "waiting"));
+      list.append(element("p", hasWaiting ? "No active runs. Select Waiting to see runs that need attention."
+        : "No runs in this category.", "empty"));
+    }
     if (focused) [...container.querySelectorAll("[data-run-id]")]
       .find((card) => card.dataset.runId === focused)?.focus({preventScroll: true});
   }
@@ -168,8 +172,9 @@
       const revision = run.revision ? "Revision " + run.revision : "Unavailable";
       const tasks = run.tasks || [];
       const total = tasks.length;
+      const reconciled = tasks.filter(task => task.status === "completed").length;
       card.append(heading, element("p", revision + (run.state !== "unavailable"
-        ? " · " + run.delivered + "/" + total + " delivered" : ""), "task-meta"));
+        ? " · " + run.delivered + "/" + total + " delivered" + (reconciled ? " · " + reconciled + " reconciled" : "") : ""), "task-meta"));
       if (badge) card.append(badge);
       const group = run.flow_group || run.project_group?.id;
       if (matches(run, "active") && group) {

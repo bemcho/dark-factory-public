@@ -1,15 +1,17 @@
 """One-shot observations for coordinated flow reloads. Never mutates the controller."""
+from contextlib import ExitStack
 import hashlib
 from pathlib import Path
 import re
 import time
 import uuid
 
+import df_actions
 import df_flow as flow
 import df_recovery as recovery
 from dark_factory import channel
 from dark_factory.file_events import wake_on_change
-from dark_factory.promotion import GIT_OBJECT_ID, _git, _require_quiet
+from dark_factory.promotion import GIT_OBJECT_ID, _git, _git_layout, _require_quiet
 from dark_factory.queue_lanes import current_home, lane_homes
 from dark_factory.state import require
 from dark_factory.work_queue import JOB_ID, STATES, TERMINAL, durable_json, local_json
@@ -39,23 +41,30 @@ def parked_sync(state, manifest, beat):
     return sync["reason"] == MAIN_CONFLICT and "resolution" not in sync and "sync_resolution" not in manifest
 
 
-def parked_job(job, row, state, beat):
-    if not beat or not row:
-        return False
+def matching_wait(job, state, beat):
     waits = beat.get("waiting_jobs", {})
     wait = waits.get(job["name"]) if isinstance(waits, dict) else None
     scheduler = state.get("scheduler")
     saved = scheduler.get("waiting_jobs") if isinstance(scheduler, dict) else None
-    if not isinstance(wait, dict) or not isinstance(saved, dict) or wait != saved.get(job["name"]):
+    if isinstance(wait, dict) and isinstance(saved, dict) and wait == saved.get(job["name"]):
+        return wait
+    return {}
+
+
+def parked_job(job, row, state, beat):
+    if not beat or not row:
         return False
+    wait = matching_wait(job, state, beat)
     reason, since = wait.get("reason"), wait.get("since")
-    if not (isinstance(reason, str) and reason.startswith(ADMISSION_WAITS)
+    held = (row["phase"] == "repair" and row["reason"] == "worker launch failed"
+            and job.get("blocked") is True and reason == "manifest blocker present")
+    if not (isinstance(reason, str) and (held or reason.startswith(ADMISSION_WAITS))
             and type(since) is int and 0 < since <= beat["timestamp"] and row["updated"] <= beat["timestamp"]
             and wait.get("phase") == row["phase"]):
         return False
     # A repair keeps the review decision in the row. Its admission wait lives in the scheduler.
     if row["phase"] == "repair":
-        return row["reason"] == "review requested repair" and since >= row["updated"] and row["attempt"] > 0
+        return (held or row["reason"] == "review requested repair") and since >= row["updated"] and row["attempt"] > 0
     return row["phase"] == "ready" and reason == flow.wait_description(job, row["reason"])
 
 
@@ -68,7 +77,8 @@ def busy_reason(state, manifest, *, beat=None):
             return "active leases"
         repair = next(iter(leases))
         row = state["jobs"].get(repair, {})
-        if row.get("phase") != "repair" or not parked_job({"name": repair}, row, state, beat):
+        job = next((j for j in manifest["jobs"] if j["name"] == repair), None)
+        if not job or row.get("phase") != "repair" or not parked_job(job, row, state, beat):
             return "active leases"
     if state.get("main_sync") and not parked_sync(state, manifest, beat):
         return "main synchronization pending"
@@ -85,16 +95,16 @@ def busy_reason(state, manifest, *, beat=None):
     return ""
 
 
-def group_receipts(homes, group, *, checkout=None):
+def group_receipts(homes, group, *, checkouts=()):
     # A queue worker can outlive its controller's current job_id.
     for home in homes:
         for path in home.glob("*/job.json"):
             if JOB_ID.fullmatch(path.parent.name):
                 job = local_json(path)
                 if not job:
-                    require(checkout is None, f"unable to confirm queue job {path.parent.name}")
+                    require(not checkouts, f"unable to confirm queue job {path.parent.name}")
                     continue
-                if job.get("resource_group") != group and (checkout is None or job.get("checkout") != checkout):
+                if job.get("resource_group") != group and job.get("checkout") not in checkouts:
                     continue
                 if not isinstance(job.get("state"), str) or job["state"] not in TERMINAL:
                     yield path.parent.name
@@ -124,6 +134,45 @@ def fresh_heartbeat(path, group):
     return beat
 
 
+def held_worker_exit(docs, job, row):
+    """Prove the held attempt ended, without authorizing another launch."""
+    name = df_actions._attempt_name(job, row["attempt"])
+    require(row.get("run_name") == name, "held worker attempt changed")
+    run = df_actions._existing_run(docs, name)
+    require(run is not None, "missing held worker journal")
+    path = run / "run" / "events.json"
+    require(path.resolve() == path, "unexpected worker journal path")
+    evidence = df_actions._events(run)
+    launches = [e for e in evidence if "launch" in e]
+    require(len(launches) == 2 and all(e.get("task_id") == name and e.get("attempt_id") == f"{name}-attempt-1"
+            and isinstance(e["launch"], dict) and e["launch"].get("role") == "worker"
+            and e["launch"].get("cwd") == job["cwd"] for e in launches), "ambiguous held worker journal")
+    start, end = (e["launch"] for e in launches)
+    code = end.get("exit_code")
+    require(start.get("phase") == "start" and end.get("phase") == "end"
+            and isinstance(start.get("id"), str) and start["id"] and start["id"] == end.get("id")
+            and end.get("outcome") == "exited" and end.get("completion") == "failed"
+            and type(code) is int and code != 0 and end.get("returncode") == code,
+            "missing confirmed failed worker exit")
+    return lambda: (df_actions._existing_run(docs, name) == run and path.resolve() == path
+                    and df_actions._events(run) == evidence)
+
+
+def passed_branch_check(homes, state, job, row, *, label):
+    checkout = Path(job["cwd"])
+    require(row.get("queue_cwd") == str(checkout), f"mismatched {label} checkout")
+    ident = row.get("job_id")
+    require(isinstance(ident, str) and JOB_ID.fullmatch(ident), f"missing {label} check ID")
+    paths = [root / ident / "job.json" for root in homes if (root / ident / "job.json").is_file()]
+    require(len(paths) == 1, f"missing or ambiguous {label} check")
+    receipt = local_json(paths[0])
+    check = dict(id=ident, kind="check", resource_group=state["group"], checkout=str(checkout),
+                 revision=row["revision"], state="passed")
+    require(isinstance(receipt, dict) and all(receipt.get(key) == value for key, value in check.items()),
+            f"{label} check does not match")
+    return paths[0], receipt
+
+
 def require_parked_repair(registry, docs, homes, state, manifest):
     recovery.require_quiescent(state)
     escalation = state.get("escalation", {})
@@ -131,28 +180,32 @@ def require_parked_repair(registry, docs, homes, state, manifest):
     require(isinstance(request, dict) and request.get("status") != "uncertain", "uncertain escalation")
     name, = state["leases"]
     row = state["jobs"][name]
-    job = recovery.approved_job(manifest, state, name, row)
+    if row["reason"] == "worker launch failed":
+        job = next((j for j in manifest["jobs"] if j["name"] == name), None)
+        require(job and job.get("blocked") is True and job["approved"] and job["independent"]
+                and row.get("spec") == flow.identity(job) and job["target"] == state.get("target")
+                and not row.get("job_id") and not row.get("retry_reserved") and not row.get("handoff_result_id"),
+                "held worker does not match the saved job")
+        unchanged = held_worker_exit(docs, job, row)
+    else:
+        job = recovery.approved_job(manifest, state, name, row)
+        path, receipt = passed_branch_check(homes, state, job, row, label="repair")
+
+        def unchanged():
+            return local_json(path) == receipt
+
     checkout = Path(job["cwd"])
-    require(flow.write_scope(job) and row.get("queue_cwd") == str(checkout),
-            "missing repair write scope or mismatched checkout")
+    require(flow.write_scope(job), "missing repair write scope")
     expected = flow.worker_lease(job, flow.scope_repository(checkout))
     require(state["leases"][name] == expected, "repair lease does not match the approved job")
-    ident = row.get("job_id")
-    require(isinstance(ident, str) and JOB_ID.fullmatch(ident), "missing repair check ID")
-    paths = [root / ident / "job.json" for root in homes if (root / ident / "job.json").is_file()]
-    require(len(paths) == 1, "missing or ambiguous repair check")
-    receipt = local_json(paths[0])
-    check = dict(id=ident, kind="check", resource_group=state["group"], checkout=str(checkout),
-                 revision=row["revision"], state="passed")
-    require(isinstance(receipt, dict) and check.items() <= receipt.items(), "repair check does not match")
     with flow.df_stage.staging_lock(checkout, blocking=False):
         _require_quiet(checkout)
         require(_git(checkout, "rev-parse", "HEAD") == row["revision"], "repair checkout moved")
         require(not flow.active_checkout_run(registry, docs, checkout), "repair checkout in use")
-        require(not next(group_receipts(homes, state["group"], checkout=str(checkout)), None),
+        require(not next(group_receipts(homes, state["group"], checkouts=(str(checkout),)), None),
                 "queue job pending for repair group or checkout")
-        require(local_json(paths[0]) == receipt and _git(checkout, "rev-parse", "HEAD") == row["revision"],
-                "repair check or checkout changed")
+        require(unchanged() and _git(checkout, "rev-parse", "HEAD") == row["revision"],
+                "repair evidence or checkout changed")
 
 
 def observe(registry, folder, manifest, baseline, pins, *, allow_idle_waits=False):
@@ -216,12 +269,30 @@ def require_parked_stage(state, manifest, beat, ident):
     require(isinstance(request, dict) and request.get("status") != "uncertain",
             "flow has an uncertain escalation")
     members = set(state.get("stage_batch", {}).get("members", [state["stage_owner"]]))
+    jobs = {job["name"]: job for job in manifest["jobs"]}
+    held = []
     for name in state.get("leases", {}):
         row = state["jobs"].get(name, {})
-        if name not in members:
-            require(row.get("phase") == "stage" and row.get("reason") == "review PASS"
-                    and GIT_OBJECT_ID.fullmatch(row["revision"]), f"unconfirmed lease for {name}")
+        if name in members:
+            continue
+        require(row.get("phase") == "stage" and row.get("reason") == "review PASS"
+                and GIT_OBJECT_ID.fullmatch(row["revision"]), f"unconfirmed lease for {name}")
+        job = jobs.get(name)
+        if not job or job.get("blocked") is not True:
             recovery.approved_job(manifest, state, name, row)
+            continue
+        require(job.get("repair_for") not in members and name not in manifest.get("included_repairs", {}),
+                f"{name}: manifest hold is on a repair for the failed stage or an authorized inclusion")
+        require(job["approved"] and job["independent"] and row.get("spec") == flow.identity(job)
+                and job["target"] == state.get("target") and row["attempt"] > 0
+                and all(state["jobs"].get(dep, {}).get("phase") == "verified" for dep in job["depends_on"]),
+                f"{name}: manifest hold does not match an approved independent reviewed job")
+        wait = matching_wait(job, state, beat)
+        since = wait.get("since")
+        require(wait.get("phase") == "stage" and wait.get("reason") == "manifest blocker present"
+                and type(since) is int and 0 < since <= beat["timestamp"] and row["updated"] <= since,
+                f"{name}: missing or mismatched stage hold wait")
+        held.append(job)
     for name, row in state["jobs"].items():
         require(row["phase"] in {"ready", "verified", "blocked", "stage"}, f"{name} in {row['phase']}")
     automatic = flow.authorized_repairs(manifest)
@@ -230,7 +301,7 @@ def require_parked_stage(state, manifest, beat, ident):
         name = job["name"]
         row = state["jobs"].get(name, {})
         if row.get("phase") == "stage" and not flow.approval_reason(job):
-            require(not (automatic.get(name) == ident and job.get("repair_for") == state["stage_owner"]),
+            require(not (ident and automatic.get(name) == ident and job.get("repair_for") == state["stage_owner"]),
                     f"authorized automatic integration repair {name} is staged")
             require(name not in manifest.get("included_repairs", {}),
                     f"authorized repair inclusion {name} is staged")
@@ -239,6 +310,41 @@ def require_parked_stage(state, manifest, beat, ident):
                     f"unrecorded dependencies for {name}")
             require(flow.dependency_reason(job, state) or parked_job(job, row, state, beat),
                     f"{name} still eligible for admission")
+    return held
+
+
+def held_stage_checkout(job, state, docs, homes, repository):
+    name = job["name"]
+    row = state["jobs"][name]
+    checkout = Path(job["cwd"])
+    git_dir, common = _git_layout(checkout)
+    require(git_dir != common and common == repository, f"{name}: expected a linked worktree in the integration repository")
+    require(flow.write_scope(job) and state["leases"][name] == flow.worker_lease(job, str(common)),
+            f"{name}: held stage lease does not match the approved job scope")
+    attempt = row.get("run_name")
+    require(attempt == df_actions._attempt_name(job, row["attempt"]), f"{name}: held stage attempt changed")
+    run = df_actions._existing_run(docs, attempt)
+    require(run is not None, f"{name}: missing held stage journal")
+    events = df_actions._events(run)
+    require(events, f"{name}: missing held stage journal")
+    label = f"{name} held stage"
+    path, receipt = passed_branch_check(homes, state, job, row, label=label)
+    link = dict(run_dir=str(run / "run"), task_id=attempt, attempt_id=f"{attempt}-attempt-1")
+    require(receipt.get("task_link") == link and type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0,
+            f"{name}: held stage check does not prove a successful check of the reviewed attempt")
+
+    def confirm():
+        _require_quiet(checkout)
+        branch = _git(checkout, "branch", "--show-current")
+        require(branch and receipt.get("checkout_branch") == branch
+                and _git(checkout, "rev-parse", "HEAD") == row["revision"],
+                f"{name}: held stage checkout moved from the reviewed branch or revision")
+        require(passed_branch_check(homes, state, job, row, label=label) == (path, receipt),
+                f"{name}: held stage check changed")
+        require(df_actions._events(run) == events, f"{name}: held stage journal changed")
+
+    confirm()
+    return confirm
 
 
 def failed_stage_status(manifest_path):
@@ -266,36 +372,52 @@ def failed_stage_status(manifest_path):
         require(beat.get("manifest_job_ids") == sorted(job["name"] for job in manifest["jobs"])
                 and not {"invalid manifest", "outcome pinned"}.intersection(issues),
                 "heartbeat does not confirm the current manifest")
-        require_parked_stage(state, manifest, beat, ident)
+        receipt = recovery.failed_stage_receipt(manifest, state, owner, ident, allow_cancelled=True)
+        held = require_parked_stage(state, manifest, beat, ident if receipt["state"] == "failed" else None)
         docs = flow.recovery_docs(state)
         homes = lane_homes(current_home()).values()
-        receipt = recovery.failed_stage_receipt(manifest, state, owner, ident)
-        with flow.df_stage.staging_lock(checkout, blocking=False):
+        with flow.df_stage.staging_lock(checkout, blocking=False), ExitStack() as locks:
             branch = flow.integration_branch(manifest)
             flow.validate_reload(manifest, branch, state)
             _require_quiet(checkout)
             require(_git(checkout, "rev-parse", "HEAD") == revision,
                     "integration checkout moved from the failed revision")
-            _, base, _ = recovery.failed_stage_merge_pins(manifest, state, checkout, owner, ident)
+            _, base, _ = recovery.failed_stage_merge_pins(manifest, state, checkout, owner, ident, receipt["state"])
             require(state.get("stage_base", base) == base, "failed integration merge base does not match the saved pin")
+            held_checkouts = [Path(job["cwd"]) for job in held]
+            confirmations = []
+            if held:
+                _, repository = _git_layout(checkout)
+                for job, candidate in zip(held, held_checkouts):
+                    locks.enter_context(flow.df_stage.staging_lock(candidate, blocking=False))
+                    confirmations.append(held_stage_checkout(job, state, docs, homes, repository))
             parked = {key: value for key, value in state.items() if key not in {"stage_owner", "stage_batch"}}
             scheduler = flow.Flow(path, parked, registry, docs, dry_run=True)
             with flow.flow_state_lock(root, create=False):
                 require(not (reason := scheduler.checkout_use(manifest, root)), reason)
+                if held_checkouts:
+                    for peer in flow.peer_checkout_work(scheduler.peer_leases(root)):
+                        require(not any(flow.overlaps(peer, source) for source in held_checkouts),
+                                f"held stage checkout has active peer flow work: {peer}")
             for run in flow.group_runs(registry, docs, group):
                 active, pending = flow.journal_occupancy(run)
                 if active:
                     raise ValueError(f"unresolved journal launch for {active[0]['task_id']}")
                 if pending:
                     raise ValueError(f"pending journal writer for {pending[0]}")
-            writer = flow.active_checkout_run(registry, docs, checkout)
-            require(not writer, f"integration checkout held by run {writer}")
-            pending = next(group_receipts(homes, group, checkout=str(checkout)), None)
+            checkouts = [checkout, *held_checkouts]
+            for writer, workspace in flow.journal_writers(registry, docs, include_reviewers=True):
+                require(not flow.overlaps(workspace, checkout), f"integration checkout held by run {writer}")
+                require(not any(flow.overlaps(workspace, candidate) for candidate in held_checkouts),
+                        f"held stage checkout held by run {writer}")
+            pending = next(group_receipts(homes, group, checkouts=[str(path) for path in checkouts]), None)
             require(not pending, f"queue job {pending} pending")
+            for confirm in confirmations:
+                confirm()
             current_beat = fresh_heartbeat(beat_path, group)
             beat.pop("timestamp")
             current_beat.pop("timestamp")
-            require(recovery.failed_stage_receipt(manifest, state, owner, ident) == receipt
+            require(recovery.failed_stage_receipt(manifest, state, owner, ident, allow_cancelled=True) == receipt
                     and manifest_path.read_bytes() == source and flow.load_state(path, group) == state
                     and _git(checkout, "rev-parse", "HEAD") == revision and current_beat == beat,
                     "flow or its evidence changed during the check")

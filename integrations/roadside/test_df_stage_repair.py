@@ -10,18 +10,18 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
-from uuid import UUID
 
 KIT = Path(__file__).resolve().parent
 sys.path.insert(0, str(KIT))
 import df_drain
 import df_flow as flow
 import df_stage
+from dark_factory.state import RunStore
 
 
 class StageRepairFixture(unittest.TestCase):
     owner = "b117-labels"
-    repair = "b011-report-proof"
+    repair = "b011-vigil-proof"
     ident = "a" * 32
     reason = "The reviewed fix addresses the failed proof"
 
@@ -134,6 +134,46 @@ class StageRepairFixture(unittest.TestCase):
                       manifest_path=self.manifest_path).tick(self.manifest, "integration")
         return state
 
+    def held_stage(self):
+        manifest = flow.read_json(self.manifest_path)
+        job = manifest["jobs"][1]
+        job.update(blocked=True, paths=["proof"], write_scope=["proof"])
+        self.write(self.manifest_path, manifest)
+        self.manifest = flow.read_manifest(self.manifest_path)
+        job = self.manifest["jobs"][1]
+        self.state["leases"][self.repair] = flow.worker_lease(job, str(self.repo / ".git")) | {
+            "path_base": str(self.root)}
+        self.candidate.update(spec=flow.identity(job), run_name=self.repair, queue_cwd=str(self.source))
+        beat = self.write_heartbeat()
+        waits = {self.repair: dict(phase="stage", reason="manifest blocker present", since=beat["timestamp"])}
+        self.state["scheduler"] = {"waiting_jobs": waits}
+        self.write(self.state_path, self.state)
+        self.write(self.state_path.with_name("heartbeat.json"), beat | {"waiting_jobs": waits})
+
+        run = self.docs / f"2000-01-01-{self.repair}-factory" / "run"
+        store = RunStore(run)
+        delivery = dict(adapter="git", source=str(self.source), destination=str(self.integration),
+                        expected_base=self.base, branch=self.repair, target_branch="integration")
+        store.append(dict(type="init", project=dict(
+            id=f"fixture-{self.repair}", name=self.repair, outcome=self.repair, revision="1", inputs={}, scope="local",
+            approval_policy="explicit", budget={}, project_group=dict(id="fixture", name="fixture"),
+            tasks=[dict(id=self.repair, depends_on=[], checks=["review"], workspace=str(self.source),
+                        artifacts=["."], delivery=delivery)])))
+        attempt = dict(task_id=self.repair, attempt_id=f"{self.repair}-attempt-1")
+        store.append(attempt | dict(type="claim", worker="fixture"))
+        launch = dict(id="completed-worker", role="worker", cwd=str(self.source))
+        store.append(attempt | dict(type="progress", message="started", launch=launch | dict(phase="start")))
+        store.append(attempt | dict(type="progress", message="exited", launch=launch | dict(
+            phase="end", outcome="exited", exit_code=0, seconds=1)))
+
+        ident = self.candidate["job_id"]
+        check_path = self.lane / ident / "job.json"
+        receipt = dict(id=ident, resource_group="fixture", kind="check", state="passed", revision=self.fix,
+                       checkout=str(self.source), checkout_branch=self.repair, exit_code=0,
+                       task_link=attempt | {"run_dir": str(run)})
+        self.write(check_path, receipt)
+        return store, check_path, receipt
+
     def test_batch_recovers_lost_submission_response_with_saved_key(self):
         self.configure([self.owner], 2)
         head = self.git_merge(self.owner_revision)
@@ -173,7 +213,8 @@ class StageRepairFixture(unittest.TestCase):
         return dict(id=ident, state="failed", kind=phase, revision=head,
                     checkout=str(self.integration), error=error)
 
-    def run_checks(self, head, *, failed_id=None, failed_phase="verify", start=1, error="proof failed"):
+    def run_checks(self, head, *, failed_id=None, failed_phase="verify", start=1, error="proof failed",
+                   cancelled=False):
         steps = []
         for index, phase in enumerate(self.phases):
             failed = failed_id and phase == failed_phase
@@ -182,6 +223,8 @@ class StageRepairFixture(unittest.TestCase):
             submission = (self.integration, phase, "--single", df_stage.SINGLE_REASON, "--submission-key", ident)
             if failed:
                 result = self.failed_receipt(ident, head, phase=phase, error=error) | {"submission_key": ident}
+                if cancelled:
+                    result.update(state="interrupted", error="cancelled", ended=time.time(), resource_group="fixture")
             else:
                 result = receipt | {"state": "passed"}
             steps.append((submission, receipt, result))
@@ -189,13 +232,13 @@ class StageRepairFixture(unittest.TestCase):
                 break
 
         with (patch.object(df_stage, "_queue", side_effect=[steps[0][1]]) as queue,
-              patch.object(flow.uuid, "uuid4", side_effect=[UUID(item[1]["id"]) for item in steps])):
+              patch.object(flow, "new_submission_key", side_effect=[item[1]["id"] for item in steps])):
             state = self.tick()
             self.assertEqual([call.args[1:] for call in queue.call_args_list], [steps[0][0]])
             for index, (_, receipt, result) in enumerate(steps):
                 ident = receipt["id"]
                 self.assertEqual(state["jobs"][self.owner]["job_id"], ident)
-                if result["state"] == "failed":
+                if result["state"] != "passed":
                     self.write(self.lane / ident / "job.json", result)
                 queue.reset_mock()
                 calls = [(str(self.integration), "status", ident)]
@@ -242,6 +285,82 @@ class StageRepairTests(StageRepairFixture):
         self.assertEqual({path: path.read_bytes() for path in paths}, before)
         self.assertEqual(set(self.root.rglob("*")), entries)
         self.assertEqual(self.git(self.integration, "rev-parse", "HEAD"), self.head)
+
+    def test_failed_stage_status_accepts_a_held_reviewed_lease_and_preserves_every_pin(self):
+        store, path, _ = self.held_stage()
+        pins = (self.manifest_path, self.state_path, self.state_path.with_name("heartbeat.json"),
+                self.receipt_path, path, store.root / "events.json")
+        saved = {pin: pin.read_bytes() for pin in pins}
+        self.assertEqual(self.report(), dict(owner=self.owner, receipt=self.ident, revision=self.head,
+                         phase="blocked", failure=self.record["reason"], quiescent=True))
+        self.assertEqual({pin: pin.read_bytes() for pin in pins}, saved)
+        self.assertEqual(df_drain.busy_reason(self.state, self.manifest), "integration stage owned")
+        self.assert_rejected("no manifest blocker")
+
+    def test_failed_stage_status_rejects_inexact_held_stage_approval_wait_scope_or_check(self):
+        store, path, receipt = self.held_stage()
+        manifest = flow.read_json(self.manifest_path)
+        job = manifest["jobs"][1]
+        for change, reason in (
+            (dict(approved=False), "approved independent"), (dict(independent=False), "approved independent"),
+            (dict(blocked=dict(by="fixture", since="2000-01-01T00:00:00+00:00", reason="held", until="release")),
+             "no manifest blocker"),
+        ):
+            with self.subTest(change=change), patch.dict(job, change):
+                self.write(self.manifest_path, manifest)
+                report = self.report()
+                self.assertFalse(report["quiescent"])
+                self.assertIn(reason, report["reason"])
+        self.write(self.manifest_path, manifest)
+        for record, change, reason in (
+            (self.state["scheduler"], dict(waiting_jobs={}), "stage hold wait"),
+            (self.state["leases"][self.repair], dict(write_scope=["other"]), "approved job scope"),
+            (self.candidate, dict(run_name="other-attempt"), "held stage attempt changed"),
+        ):
+            with self.subTest(change=change), patch.dict(record, change):
+                self.write(self.state_path, self.state)
+                report = self.report()
+                self.assertFalse(report["quiescent"])
+                self.assertIn(reason, report["reason"])
+        self.write(self.state_path, self.state)
+        journal = store.root / "events.json"
+        events = journal.read_bytes()
+        journal.unlink()
+        self.assertIn("missing held stage journal", self.report()["reason"])
+        journal.write_bytes(events)
+        for change in (dict(revision=self.base), dict(resource_group="foreign"), dict(state="failed"),
+                       dict(kind="verify"), dict(task_link={}), dict(exit_code=1), dict(checkout=str(self.integration))):
+            with self.subTest(change=change):
+                self.write(path, receipt | change)
+                report = self.report()
+                self.assertFalse(report["quiescent"])
+                self.assertIn("held stage check", report["reason"])
+
+    def test_failed_stage_status_rejects_held_checkout_with_a_writer_or_changed_pin(self):
+        store, _, _ = self.held_stage()
+        dirty = self.source / "untracked"
+        dirty.touch()
+        self.assertIn("checkout is not clean", self.report()["reason"])
+        dirty.unlink()
+        peer = self.state_path.parent.parent / "peer" / "state.json"
+        peer_work = dict(phase="worker", in_flight="worker", spec={"cwd": str(self.source)})
+        self.write(peer, dict(group="peer", jobs={"active": peer_work}))
+        self.assertIn("held stage checkout has active peer flow work", self.report()["reason"])
+        peer.unlink()
+        other = self.lane / ("c" * 32) / "job.json"
+        self.write(other, dict(resource_group="another-flow", state="queued", checkout=str(self.source)))
+        self.assertEqual(self.report()["reason"], f"queue job {other.parent.name} pending")
+        other.unlink()
+        with patch.dict(os.environ, self.env, clear=True), df_stage.staging_lock(self.source):
+            self.assertIn("staging lock is busy", self.report()["reason"])
+        attempt = dict(task_id=self.repair, attempt_id=f"{self.repair}-attempt-1")
+        store.append(attempt | dict(type="progress", message="review started", launch=dict(
+            id="active-reviewer", role="reviewer", cwd=str(self.source), phase="start")))
+        self.assertIn("unresolved journal launch", self.report()["reason"])
+        store.append(attempt | dict(type="progress", message="review exited", launch=dict(
+            id="active-reviewer", role="reviewer", phase="end", outcome="exited", exit_code=0, seconds=1)))
+        self.commit(self.source, "other", "moved")
+        self.assertIn("held stage checkout moved", self.report()["reason"])
 
     def test_failed_stage_status_excludes_moved_head_and_stale_heartbeat(self):
         self.write_heartbeat(timestamp=0)
@@ -540,7 +659,7 @@ class StageRepairTests(StageRepairFixture):
 
 
 class BatchStageRepairTests(StageRepairFixture):
-    def failed_batch(self, size=2, *, spares=(), failed_phase="verify", automatic_receipt=None):
+    def failed_batch(self, size=2, *, spares=(), failed_phase="verify", automatic_receipt=None, cancelled=False):
         revisions = {self.owner: self.owner_revision}
         for index in range(size - 1):
             name = f"member-{index}"
@@ -566,7 +685,7 @@ class BatchStageRepairTests(StageRepairFixture):
             queue.assert_not_called()
         self.assertEqual(merged["members"], self.members)
         self.head = merged["head"]
-        self.failed = self.run_checks(self.head, failed_id=self.ident, failed_phase=failed_phase)
+        self.failed = self.run_checks(self.head, failed_id=self.ident, failed_phase=failed_phase, cancelled=cancelled)
         self.assertNotIn("integration", self.failed["jobs"][self.owner])
         self.assertEqual(self.failed["stage_batch"]["merged"], size)
         self.assertTrue(all(self.failed["jobs"][name]["phase"] == "blocked" for name in self.members))
@@ -588,6 +707,67 @@ class BatchStageRepairTests(StageRepairFixture):
                 self.assertIn("authorized automatic integration repair", report["reason"])
                 self.assertEqual(report["receipt"], self.ident)
                 self.assertEqual(self.state_path.read_bytes(), original)
+
+    def test_operator_cancelled_batch_test_allows_only_reviewed_manual_repair(self):
+        self.failed_batch(failed_phase="test", cancelled=True, automatic_receipt=self.ident)
+        self.write_heartbeat()
+        original = self.state_path.read_bytes()
+        receipt = self.receipt_path.read_bytes()
+        self.assertTrue(self.report()["quiescent"])
+        self.assertEqual(self.state_path.read_bytes(), original)
+        self.assertNotEqual(self.retry_batch().returncode, 0)
+        self.assertEqual(self.state_path.read_bytes(), original)
+        with patch.object(df_stage, "_queue") as queue:
+            stalled = self.tick()
+            queue.assert_not_called()
+        self.assertEqual(stalled["jobs"], self.failed["jobs"])
+        self.assertEqual(stalled["stage_batch"], self.failed["stage_batch"])
+
+        prepared = self.prepare()
+        evidence = prepared["jobs"][self.owner]["stage_repair"]
+        self.assertEqual(evidence["receipt"], json.loads(receipt))
+        self.assertEqual(evidence["batch"], self.failed["stage_batch"])
+        with patch.object(df_stage, "_queue") as queue:
+            merged = self.tick()["stage_batch"]
+            queue.assert_not_called()
+        self.assertEqual(merged["members"], [*self.members, self.repair])
+        self.assertEqual(self.git(self.integration, "rev-parse", "HEAD^1"), self.head)
+        verified = self.run_checks(merged["head"], start=20)
+        self.assertTrue(all(verified["jobs"][name]["phase"] == "verified" for name in merged["members"]))
+        self.assertEqual(self.receipt_path.read_bytes(), receipt)
+
+    def test_cancelled_batch_test_requires_matching_saved_and_durable_evidence(self):
+        self.failed_batch(failed_phase="test", cancelled=True)
+        self.write_heartbeat()
+        receipt = flow.read_json(self.receipt_path)
+        for field, value in (("error", "worker stopped without recording a result"), ("ended", None),
+                             ("submission_key", "b" * 32), ("resource_group", "another-flow"),
+                             ("revision", self.base)):
+            with self.subTest(field=field):
+                self.write(self.receipt_path, receipt | {field: value})
+                self.assertFalse(self.report()["quiescent"])
+                self.assertNotEqual(self.cli().returncode, 0)
+        self.write(self.receipt_path, receipt)
+        case = deepcopy(self.failed)
+        for member in self.members:
+            case["jobs"][member]["reason"] = f"{self.owner}: pwq failed: cancelled"
+        self.write(self.state_path, case)
+        self.assertIn("flow block reason", self.report()["reason"])
+        self.assert_rejected("flow block reason")
+        for field, value in (("queue_home", str(self.root / "other-queue")),
+                             ("result", {"id": self.ident, "revision": self.head, "state": "failed"})):
+            with self.subTest(field=field):
+                case = deepcopy(self.failed)
+                case["stage_batch"]["checks"][-1][field] = value
+                self.write(self.state_path, case)
+                self.assertFalse(self.report()["quiescent"])
+                self.assertNotEqual(self.cli().returncode, 0)
+
+    def test_cancelled_batch_build_does_not_allow_status_or_repair(self):
+        self.failed_batch(failed_phase="build", cancelled=True)
+        self.write_heartbeat()
+        self.assertFalse(self.report()["quiescent"])
+        self.assert_rejected("only a cancelled batch test")
 
     def test_resume_external_dependency_rechecks_pins_and_preserves_leases(self):
         self.failed_batch(spares=("external",))
@@ -672,7 +852,7 @@ class BatchStageRepairTests(StageRepairFixture):
         self.assertEqual(state["jobs"][self.owner]["verify_retries"][0]["check"], original[-1])
         replacement = dict(id="d" * 32, revision=self.head, state="queued", submission_key="d" * 32)
         with (patch.object(df_stage, "_queue", return_value=replacement) as queue,
-              patch.object(flow.uuid, "uuid4", return_value=UUID(replacement["id"]))):
+              patch.object(flow, "new_submission_key", return_value=replacement["id"])):
             self.tick()
             self.assertEqual(queue.call_args.args[2], "verify")
             queue.return_value = replacement | {"state": "passed"}

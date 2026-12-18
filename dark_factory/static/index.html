@@ -27,6 +27,8 @@
   <script src="/merges.js" defer></script>
   <script src="/qa.js" defer></script>
   <link rel="stylesheet" href="/verdict.css">
+  <link rel="stylesheet" href="/approvals.css">
+  <script src="/approvals.js" defer></script>
   <link rel="stylesheet" href="/vendor/highlight.css">
   <link rel="stylesheet" href="/project-files.css">
   <script src="/vendor/highlight.min.js" defer></script>
@@ -49,10 +51,76 @@
           <label for="theme">Theme</label>
           <select id="theme" aria-description="Use a light or dark dashboard, or follow your system setting."><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>
         </div>
+        <button type="button" id="approval-inbox" hidden aria-haspopup="dialog" aria-description="Review pending job scopes and recent decisions across enabled projects.">Approvals</button>
         <button type="button" id="refresh" aria-description="Request fresh dashboard data now. Your selected filters stay in place.">Refresh</button>
       </div>
     </div>
   </header>
+  <dialog id="approval-dialog" aria-labelledby="approval-heading">
+    <div class="approval-row">
+      <h2 id="approval-heading">Scope approvals</h2>
+      <button id="approval-sound" type="button" hidden aria-description="Enable and preview the two-note approval chime or mute it in this browser.">Enable sound</button>
+      <button id="approval-close" autofocus aria-description="Close without deciding. Reopen from Approvals.">Later</button>
+    </div>
+    <p id="approval-warning" role="alert" hidden></p>
+    <p id="approval-status" role="status"></p>
+    <button id="approval-next" hidden>Review next request</button>
+    <div id="approval-choice" hidden>
+      <label for="approval-select">Pending requests</label>
+      <select id="approval-select"></select>
+    </div>
+    <section id="approval-detail" hidden>
+      <p id="approval-lane"></p>
+      <h3 id="approval-job"></h3>
+      <p id="approval-scope"></p>
+      <dl>
+        <dt>Allowed files</dt><dd id="approval-files"></dd>
+        <dt>Revision</dt><dd id="approval-revision"></dd>
+        <dt>Requested</dt><dd id="approval-time"></dd>
+        <dt>Request ID</dt><dd id="approval-id"></dd>
+      </dl>
+      <label for="approval-note">Optional note for the lane and project lead</label>
+      <textarea id="approval-note" rows="2" maxlength="500"></textarea>
+      <p class="approval-help">One job at this revision. The lane must recheck ownership, scheduling and review requirements before starting.</p>
+      <div class="approval-row">
+        <button id="approval-decline">Decline</button>
+        <button id="approval-approve">Approve scope</button>
+      </div>
+    </section>
+    <details id="approval-history" hidden>
+      <summary>Recent decisions</summary>
+      <div id="approval-log"></div>
+    </details>
+  </dialog>
+  <aside id="question-dock" hidden aria-label="Agent questions">
+    <section id="question-chat" hidden aria-labelledby="question-heading">
+      <div class="approval-row">
+        <h2 id="question-heading">Agent questions</h2>
+        <button id="question-minimize" aria-label="Minimize questions" title="Minimize without answering">−</button>
+      </div>
+      <select id="question-select" aria-label="Pending questions" hidden></select>
+      <p id="question-sender"></p>
+      <p id="question-text" aria-live="polite"></p>
+      <p id="question-meta"></p>
+      <fieldset id="question-choices" hidden>
+        <legend id="question-instruction"></legend>
+        <div id="question-options"></div>
+      </fieldset>
+      <label id="question-label" for="question-reply">Reply to agent · No scope approval</label>
+      <textarea id="question-reply" rows="3" maxlength="2000" placeholder="Write a reply…"></textarea>
+      <p id="question-status" role="status"></p>
+      <div class="approval-row">
+        <button id="question-sound" hidden>Enable sound</button>
+        <button id="question-send" title="Send reply (Ctrl + Enter)">Send reply</button>
+      </div>
+    </section>
+    <button id="question-toggle" aria-controls="question-chat" aria-expanded="false">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path d="M21 11a9 9 0 0 1-13 8l-5 2 1.5-5A9 9 0 1 1 21 11Z"/><path d="M7 11h2m2 0h2m2 0h2"/>
+      </svg>
+      Questions <span id="question-count" aria-live="polite"></span>
+    </button>
+  </aside>
   <main class="shell">
     <nav id="project-tabs" class="project-tabs" aria-label="Projects" hidden></nav>
     <section class="panel" id="lane-binaries" aria-labelledby="lane-binaries-heading" hidden>

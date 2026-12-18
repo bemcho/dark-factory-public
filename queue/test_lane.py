@@ -626,8 +626,8 @@ class LaneTest(unittest.TestCase):
             return "PWQ_WALK_DIAGNOSTIC " + json.dumps(fields)
 
         crash = {"game_pid": 2605160, "game_exit": 139, "python_version": "3.10.9",
-                 "last_capture": "target/playtest/walk-demo/demo-selected.png",
-                 "game_log": "target/playtest/walk-demo/game.log"}
+                 "last_capture": "target/playtest/walk-vigil/vigil-selected.png",
+                 "game_log": "target/playtest/walk-vigil/game.log"}
         assertion = {"game_pid": 2605161, "python_version": "3.10.9",
                      "last_capture": "target/playtest/walk-arena/arena-fourth.png"}
         runtime_error = "walk.sh: 2605160 Segmentation fault         (core dumped)"

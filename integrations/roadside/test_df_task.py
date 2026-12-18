@@ -3,15 +3,21 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 KIT = Path(__file__).resolve().parent
 FACTORY = KIT.parents[1]
+sys.path[:0] = [str(KIT), str(FACTORY)]
+
+import df_common  # noqa: E402
+from dark_factory.state import RunStore  # noqa: E402
 
 
 class DfTaskTests(unittest.TestCase):
@@ -64,6 +70,21 @@ class DfTaskTests(unittest.TestCase):
         self.git(self.primary, "worktree", "add", "-b", "integration", str(self.target))
         self.source_tip = self.commit(self.source, "source change")
         self.target_tip = self.commit(self.target, "target change")
+
+    def test_receipt_preflight_warns_only_for_divergent_head(self):
+        args = ("--dry-run", "--outcome", "Approved under " + "a" * 32)
+        result = self.task(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("clearance-start", result.stderr)
+        self.assertIn(self.source_tip, result.stderr)
+        self.assertIn(self.base, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["inputs"]["base_commit"], self.base)
+        self.assertNotIn("clearance-start", self.task("--dry-run").stderr)
+        self.git(self.source, "switch", "-c", "aligned", self.base)
+        aligned = self.task(*args)
+        self.assertEqual(aligned.returncode, 0, aligned.stderr)
+        self.assertNotIn("clearance-start", aligned.stderr)
+        self.assertFalse(self.worker_call.exists())
 
     def git(self, repo, *args):
         result = subprocess.run(["git", "-C", str(repo), *args], env=self.env, check=True,
@@ -131,30 +152,30 @@ class DfTaskTests(unittest.TestCase):
         self.assertEqual(worker["cwd"], str(self.source))
         self.assertEqual(worker["branch"], "task/implementation")
 
-    def test_claim_recorder_inherits_source_lock(self):
+    def test_claim_is_recorded_under_the_source_lock(self):
         directory = self.git(self.source, "rev-parse", "--absolute-git-dir")
-        wrapper = self.root / "python-probe"
-        marker = self.root / "record-locked"
-        wrapper.write_text(textwrap.dedent(f"""\
-            #!{sys.executable}
-            import os, sys
-            if 'record' in sys.argv and sys.argv[-1].endswith('-claim.json.tmp'):
-                import fcntl
-                for fd in os.listdir('/proc/self/fd'):
-                    try:
-                        same = os.path.samestat(os.fstat(int(fd)), os.stat({directory!r}))
-                    except OSError:
-                        continue
-                    if same:
-                        fcntl.flock(int(fd), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        open({str(marker)!r}, 'w').close()
-            os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
-        """))
-        wrapper.chmod(0o755)
-        self.env["DF_PYTHON"] = str(wrapper)
-        result = self.task("--allow-temp")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(marker.exists())
+        append = RunStore.append
+        probes = []
+
+        def probe(store, event):
+            if event["type"] == "claim":
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    probes.append(event["task_id"])
+                finally:
+                    os.close(fd)
+            return append(store, event)
+
+        executable = self.local_launcher("#!/bin/sh\nexit 0\n")
+        with (patch.dict(os.environ, self.env, clear=True), patch.object(RunStore, "append", probe),
+              patch.object(sys, "argv", self.command(executable=executable)), patch.object(sys, "path", list(sys.path)),
+              patch.object(df_common, "DOCS", self.docs), patch.object(df_common, "WT", self.source.parent),
+              self.assertRaises(SystemExit) as stopped):
+            runpy.run_path(str(executable), run_name="__main__")
+        self.assertEqual(stopped.exception.code, 0)
+        self.assertEqual(probes, ["dispatch"])
 
     def only_folder(self):
         folders = list(self.docs.iterdir())
@@ -174,8 +195,10 @@ class DfTaskTests(unittest.TestCase):
         local_kit = self.root / "fixture-factory" / "integrations" / "roadside"
         local_kit.mkdir(parents=True)
         (local_kit.parents[1] / "dark_factory").symlink_to(FACTORY / "dark_factory", target_is_directory=True)
-        for file in ("df-task", "df_common.py"):
-            shutil.copy2(KIT / file, local_kit)
+        for path in KIT.iterdir():
+            if path.name not in ("df-task", "df-launch"):
+                (local_kit / path.name).symlink_to(path)
+        shutil.copy2(KIT / "df-task", local_kit)
         launcher = local_kit / "df-launch"
         launcher.write_text(script)
         launcher.chmod(0o755)
@@ -353,16 +376,67 @@ class DfTaskTests(unittest.TestCase):
                 self.assertEqual(list(self.docs.iterdir()), [old])
         self.assertFalse(self.worker_call.exists())
 
-    def test_registration_failure_retains_initialized_run_and_skips_claim(self):
+    def test_unreadable_scheduler_state_refuses_the_start_before_reserving(self):
         state = self.root / "not-a-directory"
         state.touch()
         self.env["XDG_STATE_HOME"] = str(state)
+        result = self.task("--allow-temp")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Not a directory", result.stderr)
+        self.assert_no_setup()
+
+    def test_registration_failure_retains_initialized_run_and_skips_claim(self):
+        catalog = self.root / "state" / "dark-factory"
+        catalog.mkdir(parents=True)
+        catalog.chmod(0o500)
         result = self.task("--allow-temp")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("register failed", result.stderr)
         self.assertIn(str(self.only_folder()), result.stderr)
         self.assertEqual([event["type"] for event in self.journal()], ["init"])
         self.assertFalse(self.worker_call.exists())
+
+    def factory_that_appends_through(self, code):
+        """Point DF_FACTORY at a copy of the factory whose journal runs `code` before each append."""
+        factory = self.root / "configured-factory"
+        shutil.copytree(FACTORY / "dark_factory", factory / "dark_factory", dirs_exist_ok=True)
+        with (factory / "dark_factory" / "state.py").open("a") as module:
+            module.write(textwrap.dedent("""
+                def observed(append):
+                    def wrapper(store, event):
+                %s
+                        return append(store, event)
+                    return wrapper
+
+                RunStore.append = observed(RunStore.append)
+                """) % textwrap.indent(code, " " * 8))
+        self.env["DF_FACTORY"] = str(factory)
+
+    def test_whole_setup_uses_the_configured_factory(self):
+        seen = self.root / "seen"
+        self.factory_that_appends_through(f"open({str(seen)!r}, 'a').write(event['type'] + ' ')")
+        result = self.task("--allow-temp", executable=self.local_launcher("#!/bin/sh\nexit 0\n"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(seen.read_text().split(), ["init", "claim"])
+
+    def test_any_failure_while_claiming_ends_in_one_clean_message(self):
+        executable = self.local_launcher("#!/bin/sh\nexit 0\n")
+        for error, retained in (("OSError('full')", False), ("RuntimeError('lost')", False), ("KeyError('task')", False),
+                                ("TypeError('shape')", False), ("AttributeError('get')", True)):
+            with self.subTest(error=error):
+                self.factory_that_appends_through(f"if event['type'] == 'claim': raise {error}")
+                name = error.split("(")[0].lower()
+                result = self.task("--allow-temp", name=name, executable=executable)
+                folder, = self.docs.glob(f"*-{name}-factory")
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn(f"df-task: setup stopped before launch; run retained at {folder}: claim: record failed",
+                              result.stderr)
+                self.assertEqual([path.name for path in (folder / "handoffs").glob("*.json*")],
+                                 ["01-claim.json.tmp"] if retained else [])
+                self.assertEqual("event retained at" in result.stderr, retained)
+                journal = json.loads((folder / "run" / "events.json").read_text())
+                self.assertEqual([event["type"] for event in journal], ["init"])
 
     def test_worker_start_failure_interrupts_claim_without_pid(self):
         self.env["DF_LAUNCH_CODEX"] = str(self.root / "missing-worker")

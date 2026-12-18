@@ -9,6 +9,7 @@ import argparse
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime
 import fcntl
+from functools import partial
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 from importlib import import_module
@@ -25,6 +26,7 @@ import stat
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 import uuid
 
 import df_common as df
@@ -32,15 +34,17 @@ import df_common as df
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 import df_heartbeat  # noqa: E402
+import df_plan  # noqa: E402
 import df_stage  # noqa: E402
-from df_resources import (LineCapacityWait, _path_list, _resources, reviewed_stage_workspace,  # noqa: E402
-                          scope_repository, write_scope)
+from df_resources import (JournalWriter, LineCapacityWait, ScopeDeclaration, _path_list, _resources,  # noqa: E402
+                          reviewed_stage_workspace, scope_repository, write_scope)
 from dark_factory import channel_relay, credit_wait, impact  # noqa: E402
 from dark_factory.file_events import changes  # noqa: E402
 from dark_factory.queue_lanes import current_home, lane_homes  # noqa: E402
 from dark_factory.budgets import BudgetError  # noqa: E402
 from dark_factory.promotion import GIT_OBJECT_ID, _git, _git_layout, _require_quiet  # noqa: E402
-from dark_factory.registry import RunRegistry  # noqa: E402
+from dark_factory.registry import (RunRegistry, confirmed_successors, confirmed_withdrawals,  # noqa: E402
+                                   recorded_task_scope)
 from dark_factory.state import launch_observation, require  # noqa: E402
 from dark_factory.work_queue import durable_json, sync_directory  # noqa: E402
 
@@ -53,6 +57,7 @@ overlaps = POOL["overlaps"]
 json_object = POOL["json_object"]
 group_runs = POOL["group_runs"]
 PoolJournalPending = POOL["PoolJournalPending"]
+UnreadableRun = POOL["UnreadableRun"]
 occupied_slots = POOL["occupied_slots"]
 journal_occupancy = POOL["journal_occupancy"]
 
@@ -72,7 +77,7 @@ STAGE = {"stage", "verify", "verifying"}
 TERMINAL = {"blocked", "verified"}
 ACTION_PHASES = DISPATCH | {"working", "reviewing"}
 JOB_PHASES = ACTION_PHASES | STAGE | TERMINAL | {"check", "checking"}
-IDENTITY_FIELDS = POOL["JOB_FIELDS"] - {"approved", "independent"} | {"depends_on", "checks", "id", "repair_for", "requires_verified"}
+IDENTITY_FIELDS = POOL["JOB_FIELDS"] - {"approved", "independent"} | {"depends_on", "checks", "id", "repair_for", "requires_verified", "plan_recovery"}
 IDENTITY_FIELDS |= {"worker_runtime", "reviewer_runtime", "worker_model", "worker_effort", "reviewer_model", "reviewer_effort"}
 LEASE_FIELDS = {"line", "resources", "paths", "resource_keys", "write_scope"}
 LANE = re.compile(r"agent[1-9][0-9]*")
@@ -276,6 +281,7 @@ def read_manifest(path):
         require(text_list(job.setdefault("checks", ["review"])) and job["checks"], f"{name}: invalid checks")
         try:
             write_scope(job)
+            df_plan.validate(job)
         except ValueError as error:
             raise ValueError(f"{name}: {error}") from error
 
@@ -298,6 +304,10 @@ def read_manifest(path):
                     f"{name}: repair_for must name another job in this manifest")
         missing = set(dependencies[name]) - names
         require(not missing, f"{name}: unknown dependencies {', '.join(sorted(missing))}")
+    links = manifest.get("superseded_by", {})
+    require(isinstance(links, dict) and all(old in names and isinstance(new, str)
+            and new in names and new not in links for old, new in links.items()),
+            "superseded_by must link distinct manifest jobs directly to their latest successor")
     if "sync_resolution" in manifest:
         resolution = manifest["sync_resolution"]
         require(isinstance(resolution, dict) and resolution.keys() == {"head", "main", "revision"}
@@ -391,6 +401,10 @@ def flow_state_lock(root, *, create=True):
         os.close(fd)
 
 
+def new_submission_key():
+    return uuid.uuid4().hex
+
+
 def new_job():
     return dict(phase="ready", reason="", updated=int(time.time()), attempt=0, revision="")
 
@@ -406,8 +420,15 @@ def validate_record(record):
     require(isinstance(record["phase"], str) and record["phase"] in JOB_PHASES
             and isinstance(record["reason"], str) and isinstance(record["revision"], str)
             and type(record["updated"]) in (int, float) and math.isfinite(record["updated"])
-            and type(record["attempt"]) is int and 0 <= record["attempt"] <= MAX_ATTEMPTS,
+            and type(record["attempt"]) is int and 0 <= record["attempt"] <= MAX_ATTEMPTS + 1,
             "invalid job fields in flow state")
+    if "plan_repair" in record or record["attempt"] > MAX_ATTEMPTS:
+        repair = record.get("plan_repair")
+        require(isinstance(repair, dict) and type(repair.get("attempt")) is int
+                and 1 <= repair["attempt"] <= MAX_ATTEMPTS
+                and repair["attempt"] <= record["attempt"] <= repair["attempt"] + 1
+                and record.get("spec", {}).get("plan_recovery") and record.get("plan_origin"),
+                "invalid job fields in flow state")
     require("in_flight" not in record or record["in_flight"] == record["phase"] != "blocked",
             "invalid in-flight action in flow state")
     if "rereviewed_attempt" in record:
@@ -424,8 +445,16 @@ def load_state(path, group):
     except FileNotFoundError:
         require(not path.is_symlink(), f"flow state is unavailable: {path}")
         return {"group": group, "jobs": {}}
+    return validate_state(state, group)
+
+
+def validate_state(state, group):
     require(isinstance(state, dict) and state.get("group") == group and isinstance(state.get("jobs"), dict),
             "flow state has an invalid group or jobs")
+    history = state.get("archived_jobs", {})
+    require(isinstance(history, dict) and not history.keys() & state["jobs"].keys(), "invalid job archive")
+    for record in history.values():
+        validate_record(record)
     for record in state["jobs"].values():
         validate_record(record)
     verifying = {name for name, record in state["jobs"].items() if record["phase"] in {"verify", "verifying"}}
@@ -496,6 +525,8 @@ def worker_lease(job, repository):
 
 def validate_reload(manifest, branch, state, *, pin_outcomes=False):
     ignored = []
+    require(not any(job["name"] in state.get("archived_jobs", {}) for job in manifest["jobs"]),
+            "use a new job name for an archived assignment")
     require(manifest["group"] == state["group"], "cannot change group during watch")
     require(state.get("integration", manifest["integration"]) == manifest["integration"]
             and state.get("target", branch) == branch, "cannot change a flow's integration checkout or branch")
@@ -509,7 +540,7 @@ def validate_reload(manifest, branch, state, *, pin_outcomes=False):
     members = state.get("stage_batch", {}).get("members", [])
     for name, record in state["jobs"].items():
         if name not in members and (record["phase"] in TERMINAL or record["phase"] == "ready" and not (
-                record["attempt"] or "in_flight" in record)):
+                record["attempt"] or "in_flight" in record or "admission_recovery" in record)):
             continue
         job = jobs.get(name)
         spec = record.get("spec", {})
@@ -566,7 +597,8 @@ def upstream_snapshot(manifest, state, root):
     peers = {}
     for lane, path in upstream_paths(manifest, root).items():
         try:
-            peers[lane] = load_state(path, path.parent.name)["jobs"]
+            peer_state = load_state(path, path.parent.name)
+            peers[lane] = peer_state.get("archived_jobs", {}) | peer_state["jobs"]
         except (OSError, ValueError, TypeError, KeyError):
             peers[lane] = None
     edges = {}
@@ -624,6 +656,10 @@ def recovery_docs(state):
     return root.resolve()
 
 
+def runs_job(task_name, job_name):
+    return task_name == job_name or task_name.startswith(f"{job_name}-retry-")
+
+
 def admission(registry, docs, state, *, occupied_workspaces=None, existing_runs=None):
     active = pending = 0
     names, workspaces = set(), set()
@@ -640,7 +676,7 @@ def admission(registry, docs, state, *, occupied_workspaces=None, existing_runs=
             if existing_runs is not None:
                 existing_runs.append((task_name, workspace))
             matches = {name for name in reservations if state["jobs"][name].get("spec", {}).get("cwd") == str(workspace)
-                       and (task_name == name or task_name.startswith(f"{name}-retry-"))}
+                       and runs_job(task_name, name)}
             if not matches and occupied_workspaces is None:
                 continue
             scoped = {"handoffs": run.get("handoffs"), "tasks": {task_name: task},
@@ -692,13 +728,26 @@ def escalation_fingerprint(record, *details):
     return hashlib.sha256(json.dumps(fingerprint).encode()).hexdigest()
 
 
+def superseded_jobs(state, manifest):
+    if not manifest.get("superseded_by"):
+        return {}
+    jobs = manifest["jobs"]
+    eligible = {job["name"] for job in jobs if not approval_reason(job) and not job.get("repair_for")}
+    for job in jobs:
+        if state["jobs"].get(job["name"], {}).get("phase") != "verified":
+            eligible.difference_update(job.get("depends_on", []))
+    return confirmed_successors(state, manifest.get("superseded_by"), eligible)
+
+
 def current_blockers(state, manifest):
     """Select blockers that still need attention from retained flow state."""
     names = {job["name"] for job in manifest["jobs"]}
+    names.difference_update(superseded_jobs(state, manifest))
     owner = state.get("stage_owner")
+    withdrawn = confirmed_withdrawals(state)
     return {name: record for name, record in state["jobs"].items()
-            if record["phase"] == "blocked" and (name in names or record.get("uncertain_dispatch")
-                                                 or name == owner)}
+            if name not in withdrawn and record["phase"] == "blocked"
+            and (name in names or record.get("uncertain_dispatch") or name == owner)}
 
 
 def hook_result(hook, payload):
@@ -795,22 +844,110 @@ def _legacy_scope_checkout(run, name, checkout, active):
     return destination
 
 
-def journal_writers(registry, docs, *, include_reviewers=False, for_scope=False):
+def scope_declaration(run, name, active):
+    """Return the newest write scope recorded by the open attempt, or None without one."""
+    task = run["tasks"][name]
+    attempt = task["current_attempt"]
+    if not task["writer_pending"] or any(
+            event["task_id"] == name and event["attempt_id"] != attempt for event in active):
+        return None
+    recorded = [event["write_scope"] for event in run["events"] if "write_scope" in event
+                and event.get("task_id") == name and event.get("attempt_id") == attempt]
+    if not recorded:
+        return None
+    delivery = task["spec"]["delivery"]
+    return ScopeDeclaration(folder=run["handoffs"].parent, checkout=Path(task["attempts"][-1]["workspace"]),
+                            branch=delivery.get("branch"), target=delivery.get("target_branch"), paths=recorded[-1])
+
+
+def open_checkouts(run, active, pending, workspace):
+    """Pair each open writer of a run with the checkouts it uses. `workspace` finds the one its task claims."""
+    names = set(pending) | {event["task_id"] for event in active}
+    writers = {(name, workspace(name)) for name in names}
+    writers.update((event["task_id"], cwd) for event in active if (cwd := launch_workspace(event)) is not None)
+    return sorted(writers)
+
+
+def worker_launches(active):
+    return [event for event in active if launch_observation(event)["role"] == "worker"]
+
+
+def claimed_workspace(run, name):
+    return Path(run["tasks"][name]["spec"]["workspace"]).resolve()
+
+
+def journal_writers(registry, docs, *, include_reviewers=False):
     for run in group_runs(registry, docs, None):
         active, pending = journal_occupancy(run)
         if not include_reviewers:
-            active = [event for event in active if launch_observation(event)["role"] == "worker"]
-        names = set(pending) | {event["task_id"] for event in active}
-        writers = set()
-        for name in names:
-            checkout = Path(run["tasks"][name]["spec"]["workspace"]).resolve()
-            if for_scope and name not in pending:
-                checkout = _legacy_scope_checkout(run, name, checkout, active)
-            writers.add((name, checkout))
-        for event in active:
-            if (cwd := launch_workspace(event)) is not None:
-                writers.add((event["task_id"], cwd))
-        yield from sorted(writers)
+            active = worker_launches(active)
+        yield from open_checkouts(run, active, pending, partial(claimed_workspace, run))
+
+
+def scope_writers(registry, docs):
+    """Yield each open writer that a Git write scope is compared with, and what its attempt declared."""
+    for run in group_runs(registry, docs, None):
+        try:
+            writers = run_scope_writers(run)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise UnreadableRun(run["path"], df.described(error)) from error
+        yield from writers
+
+
+def run_scope_writers(run):
+    active, pending = journal_occupancy(run)
+    active = worker_launches(active)
+
+    def workspace(name):
+        checkout = claimed_workspace(run, name)
+        return checkout if name in pending else _legacy_scope_checkout(run, name, checkout, active)
+
+    return [JournalWriter(name, checkout, scope_declaration(run, name, active))
+            for name, checkout in open_checkouts(run, active, pending, workspace)]
+
+
+def registered_repositories(record):
+    """Return the repositories a run was registered for, or nothing when one of them is no longer there."""
+    scope = recorded_task_scope(record) if isinstance(record, dict) else None
+    repositories = scope["git_common_dirs"] if scope else ()
+    return set(map(str, repositories)) if all(path.is_dir() for path in repositories) else set()
+
+
+class RepositoryRuns:
+    """The run catalog without the runs registered for other repositories, whose files may be damaged or gone.
+
+    It serves checks that only need declared scopes, because a declaration covers the registered checkout alone.
+    A scoped flow job also waits for undeclared writers. They can work in any checkout, so it reads every run.
+    """
+
+    def __init__(self, registry, repository):
+        self.path = registry.path
+        self.repository = repository
+        self.registered = [(record, registered_repositories(record)) for record in registry.records()]
+
+    def records(self):
+        return [record for record, repositories in self.registered
+                if not repositories or self.repository in repositories]
+
+    def repository_of(self, declaration):
+        """Prefer the registration to the checkout, which may be gone. None when neither tells."""
+        run = str(declaration.folder / "run")
+        registered_here = any(self.repository in repositories and record["path"] == run
+                              for record, repositories in self.registered)
+        return self.repository if registered_here else scope_repository(declaration.checkout)
+
+    def scope_writers(self):
+        # The catalog directory holds no run folders, so this reads catalogued runs only. An unfinished
+        # or abandoned folder has no claim yet, and every claim needs the catalog lock.
+        return scope_writers(self, self.path.parent)
+
+
+def registered_checkout_writers(registry, checkout):
+    """Return the open writers in a checkout by the runs registered for it. No other journal is read."""
+    records = [record for record in registry.records() if isinstance(record, dict)
+               and (scope := recorded_task_scope(record)) and checkout in scope["paths"]]
+    runs = SimpleNamespace(path=registry.path, records=lambda: records)
+    return [writer for writer in scope_writers(runs, registry.path.parent) if writer.checkout == checkout]
 
 
 def active_checkout_run(registry, docs, checkout):
@@ -818,9 +955,21 @@ def active_checkout_run(registry, docs, checkout):
                  if overlaps(path, checkout)), None)
 
 
+def flow_state_files(root):
+    return sorted(root.glob("*/state.json"))
+
+
+def flow_states(paths):
+    for path in paths:
+        state = read_json(path)
+        require(isinstance(state, dict) and state.get("group") == path.parent.name, f"invalid flow state: {path}")
+        yield path.parent.name, state
+
+
 class Flow:
     def __init__(self, path, state, registry, docs, *, dry_run=False, require_relay=False, manifest_path=None):
         self.manifest_path = manifest_path
+        self.retirement_session = uuid.uuid4().hex
         self.require_relay = require_relay
         self.path = path
         self.state = state
@@ -901,8 +1050,11 @@ class Flow:
         yield from (path for _, path in self.journal_writers(include_reviewers=True)
                     if any(overlaps(path, checkout) for checkout in checkouts))
 
-    def journal_writers(self, *, include_reviewers=False, for_scope=False):
-        yield from journal_writers(self.registry, self.docs, include_reviewers=include_reviewers, for_scope=for_scope)
+    def journal_writers(self, *, include_reviewers=False):
+        yield from journal_writers(self.registry, self.docs, include_reviewers=include_reviewers)
+
+    def scope_writers(self):
+        return sorted(scope_writers(self.registry, self.docs), key=lambda writer: (writer.task, writer.checkout))
 
     def checkout_has_writer(self, integration):
         return next(self.checkout_writers((integration,)), None) is not None
@@ -1020,12 +1172,7 @@ class Flow:
             self.save()
 
     def peer_leases(self, root):
-        for path in sorted(root.glob("*/state.json")):
-            if path != self.path:
-                state = read_json(path)
-                require(isinstance(state, dict) and state.get("group") == path.parent.name,
-                        f"invalid flow state: {path}")
-                yield path.parent.name, state
+        yield from flow_states(path for path in flow_state_files(root) if path != self.path)
 
     def worker_retry_wait(self, manifest, job, record, peers):
         checkout = Path(job["cwd"])
@@ -1068,14 +1215,16 @@ class Flow:
                     except (KeyError, TypeError, *ACTION_ERRORS) as error:
                         operation = "worker retry" if retry_worker else "repair"
                         return f"waiting for {operation} checkout ownership ({error})"
-                if scoped:
+                if scoped != []:
                     repository = scope_repository(job["cwd"])
-                    if not repository:
+                    if scoped and not repository:
                         return "waiting for Git repository identity of declared write scope"
+                if repository:
                     try:
                         if claim and not checkouts:
                             stack.enter_context(self.registry.locked())
-                        journal_writers = sorted(set(self.journal_writers(for_scope=True)))
+                        journal_writers = (self.scope_writers() if scoped else
+                                           list(RepositoryRuns(self.registry, repository).scope_writers()))
                     except (KeyError, TypeError, *ACTION_ERRORS) as error:
                         return f"waiting for journal write scope ownership ({error})"
                 if claim:
@@ -1120,7 +1269,7 @@ class Flow:
                 else:
                     record.setdefault("spec", identity(job))
                 record["in_flight"] = record["phase"]
-                self.state.setdefault("leases", {})[name] = worker_lease(job, repository)
+                self.state.setdefault("leases", {})[name] = worker_lease(job, repository if scoped else None)
                 self.save()
         return reason
 
@@ -1285,6 +1434,14 @@ class Flow:
                 updated["phase"] = "check"
             if phase in {"verify", "verifying"} and updated["phase"] == "repair":
                 updated["phase"] = "blocked"
+            if (df_plan.eligible(job, record, self.state) and record["attempt"] == manifest["max_attempts"]
+                    and not dependency_reason(job, self.state)):
+                if (phase == "reviewing" and updated["phase"] == "blocked"
+                        and updated["reason"] == "review requested repair; retry limit reached"):
+                    df_plan.reserve(updated, "review", feedback=updated["feedback"])
+                if (phase == "checking" and updated["phase"] == "repair"
+                        and updated["reason"].startswith("pwq failed:")):
+                    df_plan.reserve(updated, "check", failure=updated["reason"])
             updated.pop("in_flight", None)
             validate_record(updated)
             require(updated["phase"] in TRANSITIONS[phase] | {phase, "blocked"},
@@ -1297,6 +1454,13 @@ class Flow:
         except ACTION_ERRORS as error:
             updated = record | {"phase": "blocked", "reason": str(error)}
             updated.pop("in_flight", None)
+            if (phase == "stage" and isinstance(error, df_stage.MergeConflict)
+                    and df_plan.eligible(job, record, self.state)
+                    and error.head and error.paths and set(error.paths) <= set(job["write_scope"])
+                    and self.state.get("stage_owner") == name and not self.state.get("stage_batch")
+                    and not dependency_reason(job, self.state)):
+                df_plan.reserve(updated, "merge conflict", integration=error.head, conflicts=error.paths)
+                self.release_stage()
             # df_actions reports a dirty draft only after reading the worker's exit.
             poll_uncertain = phase == "working" and not str(error).startswith("worktree is not clean:")
             launch_uncertain = phase in WORKER_DISPATCH and (
@@ -1442,7 +1606,7 @@ class Flow:
                     pass
                 else:
                     try:
-                        intent.update(submission_key=uuid.uuid4().hex, queue_home=str(df_stage.queue_home()))
+                        intent.update(submission_key=new_submission_key(), queue_home=str(df_stage.queue_home()))
                     except ACTION_ERRORS as error:
                         return self.finish_batch(f"{owner}: {error}")
                 checks.append(intent)
@@ -1486,6 +1650,7 @@ class Flow:
     def update_waits(self, manifest, waits, sync_wait, batch_wait):
         records = self.state["jobs"]
         names = {job["name"] for job in manifest["jobs"]}
+        names.difference_update(confirmed_withdrawals(self.state))
         owner = self.state.get("stage_owner")
         batch_members = self.state.get("stage_batch", {}).get("members", ())
         waiting = {}
@@ -1493,6 +1658,8 @@ class Flow:
         now = int(time.time())
         for job in manifest["jobs"]:
             name = job["name"]
+            if name not in names:
+                continue
             record = records[name]
             phase = record["phase"]
             reason = waits.get((name, phase), "")
@@ -1526,6 +1693,7 @@ class Flow:
                     else:
                         wait["hold_note"] = (
                             "No hold owner, reason or release condition recorded. Request a hold review.")
+        names.difference_update(superseded_jobs(self.state, manifest))
         lane_wait = ""
         if not names:
             lane_wait = "no jobs in the current manifest"
@@ -1584,6 +1752,9 @@ class Flow:
         stalls = self.state.get("escalation", {}).get("capacity_stalls", {})
         beat = df_heartbeat.snapshot(self.state, manifest, current_blockers(self.state, manifest), issue,
                                      capacity_stalls=sorted(stalls))
+        if not issue and (links := superseded_jobs(self.state, manifest)):
+            beat["superseded_by"] = links
+        beat["retirement_session"] = self.retirement_session
         beat["blocked_stage_id"] = None if issue or stalls else self.blocked_stage_id(manifest)
         if beat["blocked_stage_id"]:
             beat["stage_impact"] = impact.assess(manifest, self.state, self.path.parent.parent,
@@ -1901,7 +2072,7 @@ class Flow:
         for job in manifest["jobs"]:
             name = job["name"]
             record = self.state["jobs"][name]
-            if (record["phase"] != "blocked" or record.get("uncertain_dispatch")
+            if (record["phase"] != "blocked" or "withdrawal" in record or record.get("uncertain_dispatch")
                     or name == self.state.get("stage_owner")
                     or name in self.state.get("stage_batch", {}).get("members", [])
                     or approval_reason(job) or dependency_reason(job, self.state)):
@@ -2056,7 +2227,7 @@ class Flow:
             record = self.state["jobs"][name]
             retry_worker = name in worker_retries
             reason = approval_reason(job) or (dependency_reason(job, self.state)
-                                              if phase in {"ready", "review", "stage"} or retry_worker else "")
+                                              if phase in {"ready", "review", "stage"} or retry_worker or df_plan.pending(record) else "")
             if not reason and phase == "ready" and time.time() < record.get("checkout_retry_at", 0):
                 reason = record["reason"]
             if not reason and phase == "ready" and (not record["attempt"] or "checkout_retry_at" in record) and (
@@ -2065,7 +2236,8 @@ class Flow:
                 if existing := next((run for run, workspace in existing_runs
                                      if run == name or overlaps(Path(job["cwd"]), workspace)), None):
                     reason += f" {existing}"
-            if not reason and phase in WORKER_DISPATCH and next_worker_attempt(record) > manifest["max_attempts"]:
+            if not reason and phase in WORKER_DISPATCH and not df_plan.pending(record) and (
+                    record.get("plan_repair") or next_worker_attempt(record) > manifest["max_attempts"]):
                 self.state.get("leases", {}).pop(name, None)
                 self.update(record, phase="blocked", reason="attempt limit reached")
                 messages.append(f"Block {name} (attempt limit reached)")
@@ -2197,13 +2369,15 @@ def wait_for_activity(fd):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("manifest", type=Path, help=f"flow manifest with worker/reviewer cap (default {df.DEFAULT_AGENT_CAP})")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="advance one pass")
     mode.add_argument("--watch", action="store_true", help="keep reloading the manifest (default for live runs)")
     mode.add_argument("--impact", metavar="JOB", help="show downstream waits and priority without writes")
     mode.add_argument("--failed-stage-status", action="store_true", help="report failed stage quiescence without writes")
+    mode.add_argument("--retire-lane", action="store_true", help="preview retirement of a drained controller")
+    parser.add_argument("--apply", action="store_true", help="ask the live controller to complete --retire-lane")
     mode.add_argument("--notify-drain", metavar="OWNER", help="send a one-shot controller drain notice")
     parser.add_argument("--rollout", help="unique rollout ID for --notify-drain")
     parser.add_argument("--drain-timeout", type=int, metavar="SECONDS", help="drain deadline (default 7200)")
@@ -2214,6 +2388,10 @@ def main(argv=None):
                         help="require a bound supervisor relay before starting and report later disconnects")
     parser.add_argument("--heartbeat", action="store_true", help="read supervisor status, add --watch for 5s updates")
     args = parser.parse_args(argv)
+    if args.apply and (not args.retire_lane or args.dry_run):
+        parser.error("--apply requires --retire-lane without --dry-run")
+    if args.retire_lane and (args.heartbeat or args.require_relay):
+        parser.error("--retire-lane is a separate operation")
     if args.notify_drain is not None:
         if args.dry_run or args.heartbeat or args.require_relay:
             parser.error("--notify-drain is a separate notification mode")
@@ -2240,6 +2418,10 @@ def main(argv=None):
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     try:
+        if args.retire_lane:
+            from df_lane_retirement import retire
+            print(json.dumps(retire(args.manifest, apply=args.apply), indent=2))
+            return 0
         if args.failed_stage_status:
             from df_drain import failed_stage_status
             print(json.dumps(failed_stage_status(args.manifest), indent=2))
@@ -2270,6 +2452,15 @@ def main(argv=None):
             if not args.dry_run:
                 manifest = read_manifest(args.manifest)
                 require(manifest["group"] == group, "manifest group changed while acquiring the controller lock")
+                marker = registry.root / "flows" / group / "retired.json"
+                if marker.exists() or marker.is_symlink():
+                    from dark_factory.registry import retired_flow
+                    from dark_factory.work_queue import local_json
+                    frozen = load_state(marker.with_name("state.json"), group)
+                    require(retired_flow(marker.parent, frozen, local_json(marker.with_name("heartbeat.json")),
+                                         allow_fresh=True), f"inspect inconsistent retirement record {marker}")
+                    print(f"df-flow: {group} retired. Archive {marker} before authorized reactivation.", flush=True)
+                    return 0
             if args.require_relay:
                 project, lane = df_heartbeat.channel_address(group, manifest)
                 require(channel_relay.status(project, lane)["bound"],
@@ -2295,6 +2486,11 @@ def main(argv=None):
             subscriptions = stack.enter_context(ExitStack())
             while not stopping:
                 subscriptions.close()
+                if heartbeat and path.with_name("retire-request.json").is_file():
+                    from df_lane_retirement import handle_request
+                    if handle_request(flow, stack.close):
+                        print(f"df-flow: {group} retired", flush=True)
+                        return 0
                 fd = None
                 if watch:
                     try:

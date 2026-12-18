@@ -452,6 +452,11 @@ limit sets both the worker pool size and `PWQ_WALK_SLOTS`. Inspect
 Walkers sharing a user runtime directory share a FIFO and eight GPU slots
 across lanes. Each walk waits until the total active count is below its job's
 configured limit, including walks admitted by jobs with higher limits.
+The walker reports available and required host RAM when memory is low.
+It keeps its FIFO position, releases the GPU lock between checks and retries
+until the original `-T` admission deadline. Check the group log before
+resubmitting a wait. Process detection failures and invalid RAM readings
+stop the walk.
 Commands run in order within each group.
 Group commands inherit the lane lock and receive its descriptor number
 in `PWQ_LANE_FD` for wrappers that pass the lock to snapshot readers.

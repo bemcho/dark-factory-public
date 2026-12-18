@@ -257,6 +257,7 @@ def offer_qa(task, check):
     validate_qa_checks([check])
     require(not check["required"], "Required QA belongs in the project manifest")
     require(task["status"] != "cancelled", "Cancelled task cannot accept QA offers")
+    require(task["status"] != "completed", "Completed assignment cannot accept QA offers")
     require(all(other["id"] != check["id"] for other in qa_checks(task)),
             "Duplicate QA check ID")
     task.setdefault("qa_offers", []).append(check)
@@ -428,6 +429,27 @@ def apply(state, event):
                 task.pop("rework_request", None)
         # Journal observation: no change to ownership, evidence,
         # acceptance, authorization or dependency state.
+        return
+    if kind == "reconcile_assignment":
+        require(status == "running" and task["writer_pending"] and not task.get("rework_request"),
+                "Only a running Git assignment without a rework hold can be reconciled")
+        require(task["spec"]["delivery"]["adapter"] == "git",
+                "Assignment reconciliation requires Git")
+        verdicts = attempt.get("operator_verdicts", [])
+        require(not verdicts or verdicts[-1]["verdict"] != "needs-rework",
+                "Assignment reconciliation cannot clear an operator rework hold")
+        require(required_qa_passed(task, attempt), "Required human QA missing or failed")
+        proof = event.get("proof")
+        fields(proof, ("group", "job", "candidate", "integration_merge", "verified_head",
+                       "candidate_check", "review_reference", "integration_receipts"))
+        require(all(isinstance(proof[key], str) and GIT_COMMIT_ID.fullmatch(proof[key])
+                    for key in ("candidate", "integration_merge", "verified_head")),
+                "Assignment reconciliation requires full Git pins")
+        require(all(nonempty(proof[key]) for key in ("group", "job", "candidate_check", "review_reference"))
+                and isinstance(proof["integration_receipts"], list) and proof["integration_receipts"]
+                and all(nonempty(value) for value in proof["integration_receipts"]),
+                "Assignment reconciliation requires original verification references")
+        task.update(status="completed", writer_pending=False, assignment_completion=event)
         return
     if kind == "candidate":
         require(status == "running", "Task must be running")
@@ -643,10 +665,18 @@ class RunStore:
                 self._apply_next(state, event)
             self._write_events(state["events"])
 
+    def reconcile_assignment(self, task_id, attempt_id, proof, expected_sequence):
+        """Close a proved external assignment without recording delivery approval."""
+        with self._locked():
+            state = self._load()
+            require(len(state["events"]) == expected_sequence, "Journal changed during assignment reconciliation")
+            return self._commit(state, dict(type="reconcile_assignment", task_id=task_id,
+                                            attempt_id=attempt_id, proof=proof))
+
     def append(self, event: dict) -> int:
         require(isinstance(event, dict), "Expected event object")
         require(event.get("type") not in ("begin_delivery", "finish_delivery", "block_delivery",
-                                          "rebase_blocked_delivery"),
+                                          "rebase_blocked_delivery", "reconcile_assignment"),
                 "Delivery events require the supervisor promotion path")
         require(event.get("type") != "operator_verdict", "Verdicts require a displayed preview")
         with self._locked():

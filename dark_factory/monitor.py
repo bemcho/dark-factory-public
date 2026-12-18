@@ -10,10 +10,12 @@ import time
 from itertools import islice
 from urllib.parse import parse_qs, urlsplit
 
-from . import qa_http, verdict_http
+from . import activity, approval_http, channel, clearances, qa_http, verdict_http
+from .binary_lanes import AGENT_PROJECT
 from .project_files import project_files
 from .merge_history import MergeHistory
-from .registry import FLOW_JOB_ID, RunCatalog, RunRegistry, current_heartbeat, ephemeral, heartbeat_job_ids
+from .registry import (FLOW_JOB_ID, RunCatalog, RunRegistry, current_heartbeat, ephemeral,
+                       confirmed_successors, confirmed_withdrawals, heartbeat_job_ids, retired_flow, retry_guidance)
 from .work_queue import FLOW_STATE_LIMIT, JSON_LIMIT as FLOW_JSON_LIMIT, local_json
 from .state import RunStore
 from .work_summary import commit_page
@@ -41,6 +43,8 @@ ASSETS = {
     "/favicon-32.png": ("favicon-32.png", "image/png"),
     "/qa.js": ("qa.js", "text/javascript; charset=utf-8"),
     "/qa.css": ("qa.css", "text/css; charset=utf-8"),
+    "/approvals.js": ("approvals.js", "text/javascript; charset=utf-8"),
+    "/approvals.css": ("approvals.css", "text/css; charset=utf-8"),
     "/verdict.js": ("verdict.js", "text/javascript; charset=utf-8"),
     "/verdict.css": ("verdict.css", "text/css; charset=utf-8"),
     "/project-files.css": ("project-files.css", "text/css; charset=utf-8"),
@@ -111,6 +115,21 @@ def _mark_wait_cycles(flows):
                     pending.extend(peer for peer, _ in graph.get(node, ()))
 
 
+def pending_schedules(group, cache):
+    match = AGENT_PROJECT.fullmatch(group)
+    if not match:
+        return []
+    project, suffix = match.groups()
+    if project not in cache:
+        try:
+            cache[project] = clearances.listing(project, timeout=0)
+        except channel.ChannelError:
+            cache[project] = []
+    return [{"job": row["job"], "acknowledged": bool(row["acknowledged"])}
+            for row in cache[project] if row["lane"] == suffix[1:] and isinstance(row["job"], str)
+            and FLOW_JOB_ID.fullmatch(row["job"])]
+
+
 def flow_snapshot():
     """Read df-flow state and bounded Codex progress summaries, never raw messages."""
     state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
@@ -118,18 +137,22 @@ def flow_snapshot():
     default_root = Path(os.environ.get("DF_WT", Path.home() / ".local/share/dark-factory/worktrees"))
     flows = []
     launches = {}
+    schedules = {}
     try:
         groups = sorted(flow_root.iterdir())
     except OSError:
         return []
     for group_dir in groups:
-        beat = current_heartbeat(local_json(group_dir / "heartbeat.json"), group_dir.name)
+        snapshot = local_json(group_dir / "heartbeat.json")
+        beat = current_heartbeat(snapshot, group_dir.name)
         record = local_json(group_dir / "state.json", limit=FLOW_STATE_LIMIT)
         unavailable = not record or not isinstance(record.get("jobs"), dict)
         if unavailable:
             if not beat:
                 continue
             record = {"jobs": {}}
+        if not beat and retired_flow(group_dir, record, snapshot):
+            continue
         group = record.get("group", group_dir.name)
         manifest = heartbeat_job_ids(beat) if group == group_dir.name and not unavailable else None
         sync = beat.get("main_sync") if beat and group == group_dir.name else None
@@ -164,6 +187,8 @@ def flow_snapshot():
                     since = wait.get("since")
                     if type(since) is int and 0 < since <= time.time():
                         job["wait_since"] = since
+            if guidance := retry_guidance(state):
+                job["wait_reason"] = guidance
             jobs.append(job)
         jobs.sort(key=lambda job: job["name"])
         completed = sum(job["phase"] == "verified" for job in jobs)
@@ -197,11 +222,15 @@ def flow_snapshot():
         refill = None
         if isinstance(request, dict) and type(request.get("ready")) is int:
             refill = {key: request.get(key) for key in ("ready", "threshold", "status", "created")}
+        archived = confirmed_withdrawals(record)
+        archived.update(confirmed_successors(record, (beat or {}).get("superseded_by"), manifest))
         assignments = None if manifest is None else [
-            job["name"] for job in jobs if job["name"] in manifest and job["phase"] != "verified"]
+            job["name"] for job in jobs if job["name"] in manifest and job["name"] not in archived
+            and job["phase"] != "verified"]
         flows.append({"group": group, "jobs": jobs, "refill": refill, "assignments": assignments,
                       "controller_heartbeat": beat["timestamp"] if beat and group == group_dir.name else None,
                       "state_unavailable": unavailable,
+                      "pending_clearances": pending_schedules(group_dir.name, schedules) if group == group_dir.name else [],
                       "sync_conflict": isinstance(sync, dict) and sync.get("conflict") is True,
                       "throughput": {"verified": completed, "total": len(jobs)},
                       "last_activity": latest, "lane_wait": lane_wait, "upstream": _upstream_edges(record)})
@@ -331,7 +360,9 @@ class MonitorHandler(BaseHTTPRequestHandler):
         if route_path is None:
             self.json_response(404, {"error": "Unknown registered run."})
             return
-        if route_path == "/api/runs":
+        if route_path == "/api/approvals" and not self.run_prefix:
+            approval_http.inbox(self)
+        elif route_path == "/api/runs":
             self.json_response(200, self.server.catalog.poll_snapshot())
         elif urlsplit(route_path).path == "/api/performance":
             from .performance import performance
@@ -360,7 +391,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
         elif route_path == "/api/orchestrator-channel":
             self.json_response(200, orchestrator_channel(self.server.catalog, self.run_id))
         elif route_path == "/api/flows":
-            self.json_response(200, {"flows": flow_snapshot()})
+            self.json_response(200, {"flows": flow_snapshot(), "activity": activity.snapshot()})
         elif urlsplit(route_path).path == "/api/commit-history":
             try:
                 query = parse_qs(urlsplit(route_path).query, strict_parsing=True, max_num_fields=3)
@@ -419,6 +450,8 @@ class MonitorHandler(BaseHTTPRequestHandler):
         route = self.select_run()
         if route is None:
             self.json_response(404, {"error": "Unknown registered run."})
+        elif route in ("/api/approvals", "/api/questions") and not self.run_prefix:
+            approval_http.submit(self, question=route == "/api/questions")
         elif route == "/api/qa":
             qa_http.submit_qa(self)
         elif route == "/api/verdict":
@@ -546,6 +579,10 @@ def serve(store, port, *, human_qa=False, qa_key_file=None, operator_verdicts=Fa
                 pass
         server.catalog = RunCatalog(registry, store.root)
         server.merge_histories = {}
+        server.approval_projects = {p.strip() for p in os.getenv("DF_APPROVAL_PROJECTS", "").split(",") if p.strip()}
+        for project in server.approval_projects - {"*"}:
+            channel._name(project, "approval project")
+        server.approval_secret = secrets.token_bytes(32)
         server.verdict_secret = secrets.token_bytes(32) if operator_verdicts else None
         server.qa_key = qa_http.load_qa_key(qa_key_file) if human_qa else None
         address = f"http://127.0.0.1:{server.server_address[1]}/"

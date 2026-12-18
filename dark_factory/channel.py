@@ -100,25 +100,43 @@ def _store_file(directory, name, *, create=False, limit=MAX_STORE_BYTES):
         return None
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
             or info.st_mode & 0o077 or info.st_nlink != 1):
-        raise ChannelError("channel files must be private regular files owned by the current user")
+        labels = {"-journal": "rollback journal", "-wal": "WAL", "-shm": "shared memory"}
+        label = next((value for suffix, value in labels.items() if name.endswith(suffix)), "database")
+        raise ChannelError(f"channel files must be private regular files owned by the current user ({label})")
     if info.st_size > limit:
         raise ChannelError("channel file exceeds the store size limit")
     return info
 
 
-@contextmanager
-def _connection(project, *, write=False, create=False, timeout=5):
-    _name(project, "project")
+def _channels_directory(stack, *, create=False):
     home = _state_home()
+    if create:
+        home.parent.mkdir(parents=True, exist_ok=True)
+    state = stack.enter_context(_directory(home, create=create))
+    factory = stack.enter_context(_directory("dark-factory", parent=state, create=create))
+    return stack.enter_context(_directory("channels", parent=factory, create=create, private=True))
+
+
+def projects():
+    """Discover local channel IDs without creating state or following symlinks."""
     try:
         with ExitStack() as stack:
-            if create:
-                home.parent.mkdir(parents=True, exist_ok=True)
+            directory = _channels_directory(stack)
+            return sorted(name[:-8] for name in os.listdir(directory)
+                          if name.endswith(".sqlite3") and _NAME.fullmatch(name[:-8]))
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise ChannelError("cannot list project channels") from error
+
+
+@contextmanager
+def _connection(project, *, write=False, create=False, timeout=5, row_limit=2 * MAX_TEXT_BYTES):
+    _name(project, "project")
+    try:
+        with ExitStack() as stack:
             try:
-                state = stack.enter_context(_directory(home, create=create))
-                factory = stack.enter_context(_directory("dark-factory", parent=state, create=create))
-                directory = stack.enter_context(_directory("channels", parent=factory, create=create,
-                                                             private=True))
+                directory = _channels_directory(stack, create=create)
             except FileNotFoundError:
                 if create:
                     raise
@@ -139,7 +157,7 @@ def _connection(project, *, write=False, create=False, timeout=5):
             uri = f"file:/proc/self/fd/{directory}/{name}?mode={mode}"
             with closing(sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)) as db:
                 db.row_factory = sqlite3.Row
-                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * MAX_TEXT_BYTES)
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, row_limit)
                 db.execute("PRAGMA trusted_schema = OFF")
                 if write:
                     db.execute("PRAGMA synchronous = EXTRA")

@@ -1,5 +1,47 @@
 # Recover an unstarted worker handoff
 
+## Attempt zero after Git synchronization
+
+Use this procedure only when DF rejected the original assignment for
+multiple merge bases before starting `df-task`. First verify that the
+original approval covers the current brief, model, effort and scope.
+Keep the saved job, receipt and checkout. Run this preview under the
+controller's original `DF_WT`, `DF_DOCS` and state home.
+
+```sh
+integrations/roadside/df-recover-handoff /absolute/flow.json --job JOB \
+  --project PROJECT --readmit-approval FULL_ID
+```
+
+The blocked record must have zero attempts, an empty revision and no
+lease, stage membership or launch evidence. The latest owner decision
+for this job and lane must be an approval from before the block. The saved
+outcome must cite `DF approval ID` with an unambiguous prefix of at least
+eight lowercase hexadecimal digits. Both path lists must match the receipt.
+The original branch must be clean at the approved SHA, now the sole
+merge base with the clean integration target. The helper also checks the
+saved roots against a registered sibling journal and worker log. A job
+without this evidence needs separate investigation.
+
+A preview can run alongside other work. Coordinate a full drain and stop
+only this controller before applying. Verify there are no outstanding
+launchers, reviewers, queue jobs or uncertain operations. Keep the service
+settings for restart. Rerun the same command with the following options.
+
+```sh
+--apply --confirm-no-launcher --reason "Integration now contains the approved task tip"
+```
+
+The offline command locks the controller, checkouts, run directory,
+registry and flow state. It records `admission_recovery` and returns the
+job to `ready` at attempt zero. Restart with the updated kit and verify
+the next transition. The controller checks the receipt, brief digest and
+branch again and passes the exact pin to `df-task`. Normal holds, admission,
+checks and independent review remain in force. A second application fails.
+Never use this path for a previous or uncertain launch.
+
+## Attempt one with an uncertain handoff
+
 Use `df-recover-handoff` for a flow job blocked on attempt 1 with
 `uncertain_dispatch: true` and the saved reason
 `worker handoff timed out before journal start`. This procedure applies

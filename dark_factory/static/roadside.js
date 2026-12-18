@@ -176,7 +176,7 @@ window.addEventListener("hashchange", () => {
   revealLinkedQueue();
 });
 
-function assignmentHeading(tag, title, text) {
+function assignmentHeading(tag, title, text, help) {
   const heading = queueElement("div", undefined, "assignment-heading");
   const label = tag === "h2" ? "Copy all text" : "Copy text";
   const copy = queueElement("button", label, "merge-copy");
@@ -203,17 +203,63 @@ function assignmentHeading(tag, title, text) {
       }, {once: true});
     }
   });
-  const name = withHelp(queueElement(tag, title), tag === "h2"
-    ? "Unfinished tasks across all projects, including queued and blocked work. Active shows registered runs in progress for one lane."
-    : "This controller’s unfinished tasks. Its heartbeat shows when the controller last reported, even while workers are idle.");
-  withHelp(copy, tag === "h2" ? "Copy every agent’s assignments and wait reasons as plain text." :
-    "Copy this agent’s tasks and wait reasons, including collapsed tasks.");
+  const name = withHelp(queueElement(tag, title), help);
+  withHelp(copy, tag === "h2" ? "Copy assignments, wait reasons and activity reports across all projects as plain text." :
+    "Copy this owner’s activity reports and any controller tasks, including collapsed tasks and wait reasons.");
   heading.append(name, copy, status);
   return heading;
 }
 
+const reportedStatuses = {
+  working: ["Working", "The reporting lane says work is in progress."],
+  planned: ["Planned", "The reporting lane expects this work to start later."],
+  waiting: ["Waiting", "The reporting lane says work is waiting for a next step."],
+  blocked: ["Blocked", "The reporting lane says an obstacle is preventing progress."],
+  done: ["Done", "The reporting lane says this work is complete."],
+};
+
+function assignmentTitle(project, owner) {
+  const agent = /^agent([1-9][0-9]*)$/.exec(owner);
+  return `${project} · ${agent ? "Agent " + agent[1] : owner}`;
+}
+
+function reportTime(seconds) {
+  const date = new Date(seconds * 1000);
+  const time = queueElement("time", displayTime(date));
+  time.setAttribute("datetime", date.toISOString());
+  return time;
+}
+
+function appendReportedActivity(card, entries, lines) {
+  if (!entries) return;
+  const section = queueElement("section", undefined, "assignment-activity");
+  section.append(withHelp(queueElement("h4", "Reported activity"),
+    "Work updates from a reporting lane. Reports are shown here until their expiry and have no effect on run counts."));
+  const list = queueElement("ul");
+  list.setAttribute("role", "list");
+  lines.push("Reported activity");
+  for (const {task, status, lane, note, updated, expires} of entries) {
+    const [label, help] = reportedStatuses[status];
+    const state = withHelp(queueElement("span", label, "assignment-phase"), help);
+    state.dataset.phase = status;
+    const updateTime = reportTime(updated);
+    const expiryTime = reportTime(expires);
+    const reporter = `Reported by ${lane} · Updated `;
+    const meta = queueElement("small", undefined, "task-meta");
+    meta.append(reporter, updateTime, " · Expires ", expiryTime);
+    const row = queueElement("li");
+    row.append(state, " ", queueElement("span", task, "assignment-name"), meta);
+    if (note) row.append(queueElement("p", note, "assignment-activity-note"));
+    list.append(row);
+    lines.push(`${label} ${task}`, `${reporter}${updateTime.textContent} · Expires ${expiryTime.textContent}`);
+    if (note) lines.push(note);
+  }
+  section.append(list);
+  card.append(section);
+}
+
 let lastAssignmentText;
-function renderAssignments(flows) {
+function renderAssignments(flows, activity) {
   const panel = document.getElementById("flow-assignments");
   // Update clocks independently of task text, including while copying a selection.
   refreshControllerBeats(flows);
@@ -226,17 +272,41 @@ function renderAssignments(flows) {
   const reports = [];
   const expanded = new Set([...panel.querySelectorAll("details[open]")].map(node => node.dataset.group));
   const grid = queueElement("div", undefined, "assignment-grid");
+  const byOwner = new Map();
+  const now = Date.now() / 1000;
+  for (const entry of Array.isArray(activity) ? activity : []) {
+    const {project, owner, task, lane, note, status, updated, expires} = entry || {};
+    if (![project, owner, task, lane, status].every(value => typeof value === "string")) continue;
+    if (!Object.hasOwn(reportedStatuses, status) || (note != null && typeof note !== "string")) continue;
+    if (![updated, expires].every(seconds =>
+      typeof seconds === "number" && Number.isFinite(new Date(seconds * 1000).getTime()))) continue;
+    if (expires <= now) continue;
+    const key = JSON.stringify([project, owner]);
+    if (!byOwner.has(key)) byOwner.set(key, []);
+    byOwner.get(key).push(entry);
+  }
+  function addCard(card, title, lines, help) {
+    const text = lines.join("\n");
+    reports.push(text);
+    card.prepend(assignmentHeading("h3", title, text, help));
+    grid.append(card);
+  }
   const priority = {working: 0, reviewing: 0, checking: 0, verifying: 0, verify: 1, stage: 2, blocked: 4};
   for (const flow of flows || []) {
-    const match = /^(.+)-agent([1-9][0-9]*)$/.exec(flow.group);
+    const match = /^(.+)-(agent[1-9][0-9]*)$/.exec(flow.group);
     if (!match) continue;
+    const [, project, owner] = match;
+    const key = JSON.stringify([project, owner]);
     const card = queueElement("article", undefined, "queue-card");
-    const title = `${match[1]} · Agent ${match[2]}`;
+    const title = assignmentTitle(project, owner);
     const clock = queueElement("small", undefined, "controller-beat");
     clock.dataset.group = flow.group;
     updateControllerBeat(clock, flow.controller_heartbeat);
     card.append(clock);
     const lines = [title];
+    const entries = byOwner.get(key);
+    appendReportedActivity(card, entries, lines);
+    byOwner.delete(key);
     function note(row, tag, text, style) {
       lines.push(text);
       row.append(queueElement(tag, text, style));
@@ -247,9 +317,15 @@ function renderAssignments(flows) {
     if (!flow.assignments) {
       note(card, "p", flow.state_unavailable ? "Flow state unavailable" : "No fresh assignment data");
     } else {
-      if (!jobs.length) note(card, "p", "No pending tasks");
+      if (!jobs.length && !flow.pending_clearances?.length) {
+        note(card, "p", entries ? "No pending controller tasks" : "No pending tasks");
+      }
       if (flow.sync_conflict) note(card, "p", "Main sync conflict", "assignment-conflict");
       if (flow.lane_wait) note(card, "p", flow.lane_wait, "task-meta");
+    }
+    for (const item of flow.pending_clearances || []) {
+      const status = item.acknowledged ? "acknowledged" : "awaiting acknowledgement";
+      note(card, "p", `Scheduling clearance · ${item.job} · ${status} · start unconfirmed`, "task-meta");
     }
     const extra = queueElement("details");
     extra.dataset.group = flow.group;
@@ -268,20 +344,27 @@ function renderAssignments(flows) {
       if (job.wait_reason) note(row, "small", job.wait_reason, "task-meta");
     });
     if (jobs.length > 4) card.append(extra);
-    const text = lines.join("\n");
-    reports.push(text);
-    card.prepend(assignmentHeading("h3", title, text));
-    grid.append(card);
+    addCard(card, title, lines,
+      "This owner’s controller assignments and any activity reports. The heartbeat shows when the controller last reported.");
+  }
+  for (const entries of byOwner.values()) {
+    const {project, owner} = entries[0];
+    const card = queueElement("article", undefined, "queue-card");
+    const title = assignmentTitle(project, owner);
+    const lines = [title];
+    appendReportedActivity(card, entries, lines);
+    addCard(card, title, lines, "Activity reported for this owner by the identified lane.");
   }
   const text = reports.join("\n\n");
   if (text === lastAssignmentText && panel.querySelector(".assignment-grid")) return;
   lastAssignmentText = text;
   panel.hidden = !grid.children.length;
-  panel.replaceChildren(assignmentHeading("h2", "Agent assignments · all projects", text), grid);
+  panel.replaceChildren(assignmentHeading("h2", "Agent assignments · all projects", text,
+    "Controller assignments and reported activity across all projects. Active counts registered runs for one lane."), grid);
 }
 
-function renderFlows(flows) {
-  renderAssignments(flows);
+function renderFlows(flows, activity) {
+  renderAssignments(flows, activity);
   const section = document.getElementById("flow-jobs");
   const list = document.getElementById("flow-job-list");
   section.hidden = !flows?.length;

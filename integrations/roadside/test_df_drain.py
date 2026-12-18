@@ -96,6 +96,60 @@ class DrainTests(unittest.TestCase):
         with patch.object(drain, "wake_on_change", wake):
             yield
 
+    def test_retirement_request_cannot_follow_a_reload_or_manifest_edit(self):
+        import hashlib
+        from df_lane_retirement import handle_request
+        self.parked_fixture(resolution=True)
+        controller = drain.flow.Flow(self.folder / "state.json", self.state, drain.flow.RunRegistry(),
+                                     self.docs, manifest_path=self.path)
+        mailbox = self.folder / "retire-request.json"
+        request = dict(status="pending", session=controller.retirement_session, expires=time.time() + 15,
+                       manifest=hashlib.sha256(self.path.read_bytes()).hexdigest())
+        durable_json(mailbox, request | dict(session="old"))
+        self.assertFalse(handle_request(controller, self.fail))
+        durable_json(mailbox, request | dict(expires=time.time() - 1))
+        self.assertFalse(handle_request(controller, self.fail))
+        self.assertIn("expired", json.loads(mailbox.read_text())["reason"])
+        durable_json(mailbox, request)
+        durable_json(self.path, self.manifest | dict(cap=2))
+        self.assertFalse(handle_request(controller, self.fail))
+        self.assertIn("manifest changed", json.loads(mailbox.read_text())["reason"])
+        self.assertFalse((self.folder / "retired.json").exists())
+
+    def test_retirement_requires_verified_jobs_and_a_quiet_controller(self):
+        from df_lane_retirement import retire
+        self.parked_fixture(resolution=True)
+        self.beat.update(event="heartbeat", retirement_session="a" * 32)
+        durable_json(self.folder / "heartbeat.json", self.beat)
+        for phase in ("ready", "blocked", "working"):
+            self.state["jobs"]["next"]["phase"] = phase
+            self.save()
+            with self.assertRaisesRegex(ValueError, "next"):
+                retire(self.path, apply=True)
+        self.state["jobs"]["next"]["phase"] = "verified"
+        self.save()
+        self.assertEqual(retire(self.path, apply=False)["main_sync"], self.state["main_sync"])
+        pending = self.root / "dark-factory/supervisors/handoffs/demo.json"
+        pending.parent.mkdir(parents=True)
+        for source, owner in (("demo", "peer"), ("peer", "demo")):
+            durable_json(pending, dict(status="pending", source=source, next_owner=owner))
+            with self.assertRaisesRegex(ValueError, "pending verification handoff"):
+                retire(self.path, apply=True)
+        pending.unlink()
+        with patch.object(drain.flow, "group_runs", return_value=[{}]), patch.object(
+                drain.flow, "occupied_slots", return_value=(0, 1)):
+            with self.assertRaisesRegex(ValueError, "handoff"):
+                retire(self.path, apply=True)
+        receipt = self.receipt("running")
+        with self.assertRaisesRegex(ValueError, "pending"):
+            retire(self.path, apply=True)
+        receipt.unlink()
+        self.state["leases"] = {"next": {}}
+        self.save()
+        with self.assertRaisesRegex(ValueError, "leases"):
+            retire(self.path, apply=True)
+        self.assertFalse((self.folder / "retire-request.json").exists())
+
     def test_cli_deduplicates_without_starting_controller(self):
         args = [str(Path(__file__).with_name("df-flow")), str(self.path),
                 "--notify-drain", "DF-orc-1", "--rollout", "release-1"]
@@ -166,6 +220,74 @@ class DrainTests(unittest.TestCase):
         self.check_path = self.receipt("passed")
         durable_json(self.check_path, self.check)
         return cwd
+
+    def held_fixture(self):
+        # Supply just the launch events. Pool replay uses its own full journal fixtures.
+        self.enterContext(patch.object(drain.flow, "group_runs", return_value=[]))
+        cwd = self.repair_fixture()
+        self.manifest["jobs"][0]["blocked"] = True
+        row = self.state["jobs"]["next"]
+        row.pop("queue_cwd")
+        row.pop("job_id")
+        row.update(reason="worker launch failed", run_name="next-retry-2", attempt=2)
+        self.beat["waiting_jobs"]["next"]["reason"] = "manifest blocker present"
+        self.check_path.unlink()
+        self.save()
+        durable_json(self.folder / "heartbeat.json", self.beat)
+        self.journal = self.docs / "2026-01-02-next-retry-2-factory/run/events.json"
+        self.journal.parent.mkdir(parents=True)
+        event = dict(task_id=row["run_name"], attempt_id=row["run_name"] + "-attempt-1")
+        launch = dict(id="worker-id", role="worker", cwd=str(cwd))
+        self.events = [event | dict(launch=launch | dict(phase="start")),
+                       event | dict(launch=launch | dict(phase="end", outcome="exited",
+                                                         completion="failed", exit_code=143, returncode=143))]
+        durable_json(self.journal, self.events)
+        return cwd
+
+    def test_idle_held_worker_preserves_hold_and_requires_matching_failed_exit(self):
+        cwd = self.held_fixture()
+        self.assertIn("active leases", self.observe(allow_idle_waits=False)[0])
+        self.assertEqual(self.observe(), ("", [], True))
+        self.assertEqual(json.loads((self.folder / "state.json").read_text()), self.state)
+        self.assertIs(self.manifest["jobs"][0]["blocked"], True)
+        row = self.state["jobs"]["next"]
+        wait = self.beat["waiting_jobs"]["next"]
+        for obj, change in (
+            (self.manifest["jobs"][0], dict(blocked=False)), (self.manifest["jobs"][0], dict(approved=False)),
+            (row, dict(run_name="next")), (row, dict(job_id=self.ident)), (row, dict(in_flight="repair")),
+            (row, dict(uncertain_dispatch=True)), (row, dict(revision="1" * 40)),
+            (wait, dict(since=row["updated"] - 1)), (self.state["leases"]["next"], dict(paths=["other"])),
+        ):
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.save()
+                durable_json(self.folder / "heartbeat.json", self.beat)
+                self.assertTrue(self.observe()[0])
+        self.save()
+        durable_json(self.folder / "heartbeat.json", self.beat)
+        with patch.object(drain.flow, "active_checkout_run", return_value="writer"):
+            self.assertTrue(self.observe()[0])
+        (cwd / "dirty").touch()
+        self.assertTrue(self.observe()[0])
+        (cwd / "dirty").unlink()
+        durable_json(self.check_path, self.check | dict(resource_group="foreign", state="running"))
+        self.assertTrue(self.observe()[0])
+
+    def test_held_worker_rejects_missing_ambiguous_or_different_journal(self):
+        self.held_fixture()
+        with patch.object(drain.flow, "active_checkout_run",
+                          side_effect=lambda *args: durable_json(self.journal, self.events[:1])):
+            self.assertIn("evidence or checkout changed", self.observe()[0])
+        end = self.events[-1]["launch"]
+        for change in (dict(id="other"), dict(role="reviewer"), dict(outcome="unknown"),
+                       dict(cwd="/other"), dict(exit_code=0, returncode=0), dict(completion="reported")):
+            with self.subTest(change=change), patch.dict(end, change):
+                durable_json(self.journal, self.events)
+                self.assertTrue(self.observe()[0])
+        for events in (self.events[:1], self.events * 2, []):
+            durable_json(self.journal, events)
+            self.assertTrue(self.observe()[0])
+        self.journal.unlink()
+        self.assertTrue(self.observe()[0])
 
     def test_idle_repair_preserves_lease_and_requires_idle_checkout(self):
         cwd = self.repair_fixture()

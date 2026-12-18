@@ -121,18 +121,24 @@ def snapshot(state, manifest, blocked_jobs, issue="", *, capacity_stalls=()):
                 idle_refill_id=refill_id, summary=summary)
 
 
-def mailbox_identity(path):
+def mailbox_identity(path, written=None):
     """Detect removal, replacement and in-place edits without opening a foreign file."""
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
+    # Rename can change ctime. Check the stable fields against our private
+    # file first, then use ctime to catch later edits, even with restored mtime.
+    if written is not None and (not os.path.samestat(info, written)
+                                or info.st_size != written.st_size
+                                or info.st_mtime_ns != written.st_mtime_ns):
+        return None
     return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
 
 
 def deliver(path, event, hook):
-    durable_json(path, event)
-    identity = mailbox_identity(path)
+    written = durable_json(path, event, capture_stat=True)
+    identity = mailbox_identity(path, written)
     if hook:
         if not Path(hook).is_absolute():
             raise ValueError("DF_HEARTBEAT_HOOK must be absolute")

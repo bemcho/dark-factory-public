@@ -27,10 +27,14 @@ JOB_FIELDS = {"name", "cwd", "brief", "destination", "target", "outcome", "appro
 OPTIONAL_FIELDS = {"blocked", "depends_on", "checks"}
 
 
-class PoolJournalPending(ValueError):
+class UnreadableRun(ValueError):
     def __init__(self, path, error):
         self.path = path
         super().__init__(f"cannot determine pool occupancy for {path}: {error}")
+
+
+class PoolJournalPending(UnreadableRun):
+    """A new run folder whose journal is not published yet."""
 
 
 def json_object(pairs):
@@ -92,7 +96,9 @@ def group_runs(registry, docs, group):
         folders = list(docs.iterdir())
     except FileNotFoundError:
         folders = []
-    paths = {folder / "run": False for folder in folders if folder.name.endswith("-factory")}
+    local = {folder / "run" for folder in folders if folder.name.endswith("-factory")}
+    paths = {}
+    legacy = set()
     if registry.path.exists() or registry.path.is_symlink():
         require(registry.path.is_file(), f"run registry is unavailable: {registry.path}")
     for record in registry.records():
@@ -106,6 +112,14 @@ def group_runs(registry, docs, group):
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"invalid project group in run registry: {path}") from error
         require(printable(declared), f"invalid project group in run registry: {path}")
+        # Legacy runs stored events and handoffs directly in the registered
+        # folder. Only collapse the literal local self-link, never a redirect.
+        alias = path / "run"
+        if alias in local and alias.is_symlink() and os.readlink(alias) == ".":
+            local.remove(alias)
+            legacy.add(path)
+            paths[path] = declared
+            continue
         if group is None:
             # The cross-group scan also sees retired temporary projects.
             # Skip missing journals in the extra scan. Keep the normal group
@@ -115,8 +129,9 @@ def group_runs(registry, docs, group):
             except FileNotFoundError:
                 continue
         if group is None or declared == group:
-            paths[path] = True
-    for path, registered in sorted(paths.items()):
+            paths[path] = group
+    for path in sorted(local | paths.keys()):
+        registered = path in paths
         try:
             # df-task creates the folder before init publishes its journal.
             # Delay admission during that window, then fail closed as usual.
@@ -128,13 +143,15 @@ def group_runs(registry, docs, group):
             state = read_run(path)
             project = state["project"]
             declared = project_group(path, project["id"], project["name"], project.get("project_group"))["id"]
-            require(not registered or group is None or declared == group, "journal group differs from registry")
-        except (OSError, ValueError, KeyError, TypeError) as error:
+            if expected := paths.get(path):
+                require(declared == expected, "journal group differs from registry")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             if isinstance(error, RunJournalMissing) and not registered and path.parent.is_dir():
                 raise PoolJournalPending(path, error) from error
-            raise ValueError(f"cannot determine pool occupancy for {path}: {error}") from error
+            raise UnreadableRun(path, error) from error
         if group is None or declared == group:
-            yield dict(state, handoffs=path.parent / "handoffs")
+            root = path if path in legacy else path.parent
+            yield dict(state, path=path, handoffs=root / "handoffs")
 
 
 def launcher_released(state, attempt):

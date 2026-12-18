@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily Dark Factory worktree cleanup and findings report
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/flock --no-fork "%t/df-retire.lock" "%Y/df-retire" --all --apply --daily-report
+Nice=15
+IOSchedulingClass=idle

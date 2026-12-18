@@ -1,4 +1,4 @@
-"""Evidence checks for explicit recovery of a verified df-flow delivery."""
+"""Evidence checks for reconciliation of verified df-flow assignments and deliveries."""
 import json
 import re
 from pathlib import Path
@@ -20,32 +20,10 @@ def git_common(repo):
     return Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
 
 
-def reconcile_spec(manifest_path, name, approver, authority, landing_commit, *, proof=None):
-    """Return a close spec only when terminal flow and journal evidence agree.
-
-    `approver` and `authority` are required human-supplied standing delivery
-    authority. Flow admission booleans are deliberately not treated as approval.
-    """
-    if not approver.strip() or not authority.strip():
-        raise ValueError("explicit approver and standing delivery authority are required")
-    manifest = df_flow.read_manifest(Path(manifest_path))
-    jobs = {job["name"]: job for job in manifest["jobs"]}
-    if name not in jobs:
-        raise ValueError(f"{name}: not present in the flow manifest")
-    job = jobs[name]
-    if df_flow.approval_reason(job):
-        raise ValueError(f"{name}: flow admission is blocked")
-    if git_common(manifest["integration"]) != git_common(job["destination"]):
-        raise ValueError(f"{name}: destination is not in the flow integration repository")
-    registry = RunRegistry()
-    state_path = registry.root / "flows" / manifest["group"] / "state.json"
-    state = df_flow.load_state(state_path, manifest["group"])
-    record = state.get("jobs", {}).get(name)
-    if not isinstance(record, dict) or record.get("phase") != "verified":
+def verified_pins(state, name, record):
+    """Read immutable Git pins from a verified flow with no outstanding work."""
+    if record.get("phase") != "verified":
         raise ValueError(f"{name}: flow job is not verified")
-    if (record.get("spec") != df_flow.identity(job) or state.get("integration") != manifest["integration"]
-            or state.get("target") != job["target"] or job["checks"] != ["review"]):
-        raise ValueError(f"{name}: flow identity changed or unsupported task checks")
     batch = state.get("stage_batch", {})
     if (state.get("stage_owner") == name or name in batch.get("members", [])
             or record.get("in_flight") or record.get("uncertain_dispatch")
@@ -60,11 +38,34 @@ def reconcile_spec(manifest_path, name, approver, authority, landing_commit, *, 
         raise ValueError(f"{name}: no full verified integration merge pin")
     if not isinstance(verified_head, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", verified_head):
         raise ValueError(f"{name}: no full verified integration head")
+    return sha, merge, verified_head
 
-    run_name = record.get("run_name")
-    if not isinstance(run_name, str):
-        raise ValueError(f"{name}: missing original run assignment")
-    *_, task_name, run = df_actions._paths(manifest, job | {"run_name": run_name}, record["attempt"])
+
+def require_brief_pin(name, task_name, run, launch, sha):
+    """Prove that this reviewer launch was ordered for exactly the given candidate commit."""
+    reviewer_start = launch.get("start", {}).get("launch", {})
+    brief = reviewer_start.get("brief")
+    if not isinstance(brief, str):
+        log = reviewer_start.get("log")
+        if isinstance(log, str):
+            request_path = Path(log).parent / "request.json"
+            try:
+                request = json.loads(request_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                request = None
+            if (isinstance(request, dict) and request.get("id") == reviewer_start.get("id")
+                    and request.get("run") == str(run) and isinstance(request.get("options"), dict)
+                    and request["options"].get("role") == "reviewer" and request["options"].get("name") == task_name):
+                brief = request.get("options", {}).get("brief")
+    pin = f"Review the committed worker result for {name} at exact revision {sha}."
+    if (not isinstance(brief, str) or not Path(brief).is_file()
+            or not Path(brief).read_text(errors="replace").startswith(pin)):
+        raise ValueError(f"{name}: reviewer brief does not pin the verified candidate")
+
+
+def verified_evidence(manifest, job, record, task_name, run, phases, sha, merge, verified_head):
+    """Check original review, task-linked check and integration receipts."""
+    name = job["name"]
     if not df_actions._run_exists(run):
         raise ValueError(f"{name}: original worker journal is unavailable")
     launches = df_actions._launches(run, task_name)
@@ -86,24 +87,7 @@ def reconcile_spec(manifest_path, name, approver, authority, landing_commit, *, 
     report = launch["end"].get("launch", {}).get("report")
     if not isinstance(report, str) or reviewed_report != Path(report) or not Path(report).is_file():
         raise ValueError(f"{name}: reviewer report is unavailable")
-    reviewer_start = launch.get("start", {}).get("launch", {})
-    brief = reviewer_start.get("brief")
-    if not isinstance(brief, str):
-        log = reviewer_start.get("log")
-        if isinstance(log, str):
-            request_path = Path(log).parent / "request.json"
-            try:
-                request = json.loads(request_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                request = None
-            if (isinstance(request, dict) and request.get("id") == reviewer_start.get("id")
-                    and request.get("run") == str(run) and isinstance(request.get("options"), dict)
-                    and request["options"].get("role") == "reviewer" and request["options"].get("name") == task_name):
-                brief = request.get("options", {}).get("brief")
-    pin = f"Review the committed worker result for {name} at exact revision {sha}."
-    if (not isinstance(brief, str) or not Path(brief).is_file()
-            or not Path(brief).read_text(errors="replace").startswith(pin)):
-        raise ValueError(f"{name}: reviewer brief does not pin the verified candidate")
+    require_brief_pin(name, task_name, run, launch, sha)
 
     # Validate the task-linked candidate receipt against its original task run.
     check_id = record.get("candidate_check_id")
@@ -115,7 +99,6 @@ def reconcile_spec(manifest_path, name, approver, authority, landing_commit, *, 
 
     # The final integration receipt must prove each configured phase on the
     # exact pinned merge, and the merge must be the no-ff merge of base + SHA.
-    phases = manifest.get("phases", df_stage.DEFAULT_PHASES)
     checks = record.get("integration_checks")
     if not isinstance(checks, list) or len(checks) != len(phases):
         raise ValueError(f"{name}: verified integration receipts are incomplete")
@@ -153,6 +136,46 @@ def reconcile_spec(manifest_path, name, approver, authority, landing_commit, *, 
     expected = git(integration, "merge-tree", "--write-tree", parents[1], sha).splitlines()[0]
     if tree != expected:
         raise ValueError(f"{name}: integration merge tree differs from the reviewed candidate merge")
+    return check, report, launch, receipt_refs, head
+
+
+def reconcile_spec(manifest_path, name, approver, authority, landing_commit, *, proof=None):
+    """Return a close spec only when terminal flow and journal evidence agree.
+
+    `approver` and `authority` are required human-supplied standing delivery
+    authority. Flow admission booleans are deliberately not treated as approval.
+    """
+    if not approver.strip() or not authority.strip():
+        raise ValueError("explicit approver and standing delivery authority are required")
+    manifest = df_flow.read_manifest(Path(manifest_path))
+    jobs = {job["name"]: job for job in manifest["jobs"]}
+    if name not in jobs:
+        raise ValueError(f"{name}: not present in the flow manifest")
+    job = jobs[name]
+    if df_flow.approval_reason(job):
+        raise ValueError(f"{name}: flow admission is blocked")
+    if git_common(manifest["integration"]) != git_common(job["destination"]):
+        raise ValueError(f"{name}: destination is not in the flow integration repository")
+    registry = RunRegistry()
+    state_path = registry.root / "flows" / manifest["group"] / "state.json"
+    state = df_flow.load_state(state_path, manifest["group"])
+    record = state.get("jobs", {}).get(name)
+    if not isinstance(record, dict) or record.get("phase") != "verified":
+        raise ValueError(f"{name}: flow job is not verified")
+    if (record.get("spec") != df_flow.identity(job) or state.get("integration") != manifest["integration"]
+            or state.get("target") != job["target"] or job["checks"] != ["review"]):
+        raise ValueError(f"{name}: flow identity changed or unsupported task checks")
+    sha, merge, verified_head = verified_pins(state, name, record)
+    run_name = record.get("run_name")
+    if not isinstance(run_name, str):
+        raise ValueError(f"{name}: missing original run assignment")
+    *_, task_name, run = df_actions._paths(manifest, job | {"run_name": run_name}, record["attempt"])
+    phases = manifest.get("phases", df_stage.DEFAULT_PHASES)
+    check, report, launch, receipt_refs, head = verified_evidence(
+        manifest, job, record, task_name, run, phases, sha, merge, verified_head)
+    reviewer_start = launch["start"]["launch"]
+    integration = Path(manifest["integration"])
+    branch = job["target"]
 
     folder = df.run_folder(task_name)
     task = json.loads(df.factory(folder, "packet", task_name).stdout)["task"]

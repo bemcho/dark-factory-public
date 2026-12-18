@@ -7,7 +7,9 @@ to delivery, then inspect the evidence for the exact revision that shipped.
 The local Python CLI keeps the run journal. A browser dashboard shows who owns
 each task, what is waiting and which checks have finished. The optional
 [flow controller](integrations/roadside/df-flow.md) schedules approved work
-across lanes. This is an experimental v0 release.
+across lanes. For work within an approved plan, a lane can
+[prepare one fallback and track replacement jobs](integrations/roadside/df-flow.md#recover-within-an-approved-plan).
+This is an experimental v0 release.
 
 [Try the report example](#try-it-locally) · [Architecture](arch-readme.md) · [Work queue](queue/README.md) · [Agent skills](skills/README.md)
 
@@ -20,7 +22,7 @@ example below shows a single task with two attempts.*
 
 | To find out | Look at |
 | --- | --- |
-| Who owns a task, including work that has yet to start | **Agent assignments** lists each controller’s unfinished tasks and wait reasons. Use **Copy text** to share one agent’s list. |
+| Who owns a task, including work that has yet to start | **Agent assignments** lists controller tasks, waits and [reported work outside runs](integrations/roadside/df-channel.md#report-work-outside-runs). Use **Copy text** to share one owner’s list. |
 | What is happening now | **Active** opens by default. It includes running workers and **Managed** runs where the controller owns the next step. |
 | Whether a worker is still reporting | Check the worker heart beside the task. The controller clock above it can keep advancing during code review or a queue wait. |
 | What passed | Expand **Completed work** to inspect delivery times, revisions and checks. **Code review** and **Integration checks** track separate steps. |
@@ -48,6 +50,20 @@ For a code project, try the [Git pilot](examples/git-pilot/README.md).
 For your own project, [initialize a persistent run](#run-locally) and choose
 an [operator, coordinator or maintenance skill](skills/README.md).
 
+
+## Agent skills
+
+A Git checkout includes [three skills](skills/README.md): [operating a project](skills/dark-factory/SKILL.md),
+[coordinating lanes](skills/df-orc/SKILL.md) and [maintaining DF](skills/df-dev/SKILL.md).
+
+## Start from the ZIP
+
+Use Linux `unzip` to preserve symlinks and executables. The archive ships the
+CLI, browser assets, vendor licenses, tests, the Roadside kit, both pilot
+examples and the three operator skills. `--core-only` omits the skills. Supply
+your own runtime, credentials and budget approval.
+See [flow setup and refill callbacks](integrations/roadside/df-flow.md#request-the-next-batch)
+and [portable Cargo defaults](integrations/roadside/README.md).
 
 ## What a project can be
 
@@ -93,6 +109,8 @@ Durable state records ready, running, review, revision-required, accepted, await
 - Reuse verified tools and caches. A serialized build queue can safely reuse mutable dependency artifacts in its exclusively owned checkout. Parallel mutable workspaces remain separate. Serialize exclusive devices and expensive resources.
 - Persist concise task packets, attempt outcomes and decisions outside conversation context. Resume from records after compaction, interruption or agent handoff.
 - Keep tool repairs and skill updates in their owning repositories and retain an issue queue.
+
+This repository carries the revision-pinned [priority work queue](queue/README.md) (`pwq`: checks, tests, gates, builds and verification), its Roadside walkthrough evidence capture and the run helpers ([`integrations/roadside/`](integrations/roadside/README.md)). The local agentic-tooling catalog owns the Git write guard (never packed), the domain skills and the walk's X11 helpers (the ZIP carries snapshots of those two). Project Ledger already catalogs local projects, including non-Git folders, with notes and Git review. The factory should use these where appropriate. The local work protocol and two promotion adapters are implemented; integration with other tools remains proposed.
 
 ## v0 scope
 
@@ -545,9 +563,18 @@ whose job IDs are absent from the current manifest. The card identifies a
 different Git destination when applicable. Retired blockers can appear here
 even when the flow state retains their records. Uncertain dispatches and
 blocked integration owners stay in Waiting.
-Outside flow requires a valid manifest snapshot from the same group's
+Normally, Outside flow requires a manifest snapshot from the same group's
 controller heartbeat, at most 15 seconds old. When the heartbeat expires,
 Managed and Outside flow runs return to Waiting.
+
+To [retire a lane](integrations/roadside/df-flow.md#retire-a-lane), confirm
+delivery or handoff and preview `df-flow MANIFEST --retire-lane`. With
+approval add `--apply`. The controller checks for unfinished work, pins the
+final heartbeat in `retired.json` and exits. When that heartbeat expires,
+the project supervisor drops the lane from its checks and the dashboard
+keeps its old blockers in Outside flow. New heartbeat evidence, active work
+or an unresolved manifest job restores visibility.
+
 **History** includes verified and superseded attempts, with their original
 delivery records. **Unavailable** lists unreadable runs, and **All** includes every
 category. The playtest lane includes verify jobs whose configured commands
@@ -703,6 +730,13 @@ expanded attempt details and page position. If human QA has unsaved text or a
 write in flight, the update waits until that work is submitted or discarded.
 Tabs opened before this feature need one initial manual refresh.
 
+[Automatic worktree cleanup](integrations/roadside/README.md#automatic-worktree-cleanup)
+discovers registered Git projects on each sweep. After a merge into local
+main, DF can reconcile an outstanding assignment from its original checks,
+independent review and verified integration history. The board counts it as
+**Done** and reports it separately from deliveries. A hold, stale proof or
+active assignment keeps the checkout in place.
+
 The dedicated **Merged into main** panel verifies completed Git receipts
 against the actual local target branch history. It shows the real merge
 commit, subject, commit time, task and target repository. Later commits and
@@ -711,10 +745,55 @@ Missing/changed Git history is shown as unverified; file and other-branch
 deliveries are distinct. Checks are cached by receipt identity and the
 current target ref so a three-second refresh only rechecks changed history.
 
-The monitor listens on IPv4 loopback only and is read-only by default. It
-does not launch workers, run commands from evidence, record approvals or
-deliver work. Its opt-in human QA actions are limited to claims, results and
-releases for explicitly offered checks. Other changes stay in the CLI.
+The monitor listens on IPv4 loopback only and is read-only by default.
+Optional browser actions cover human QA, implementation feedback, agent questions and
+project scope decisions. Workers and deliveries stay under their controllers.
+
+### Approve job scopes in the dashboard
+
+On a trusted workstation set `DF_APPROVAL_PROJECTS='*'` in the monitor's
+environment at startup. The shared inbox discovers all local project
+channels on each poll, including projects created later. A channel that
+cannot be read gets a warning while other projects remain usable.
+To restrict the monitor, set a comma-separated list of project IDs instead.
+Leaving the setting unset disables both dashboard inboxes.
+A lane can [request approval](integrations/roadside/df-channel.md#request-owner-approval)
+for a job pinned to a full commit and an explicit file list.
+
+[Agent questions](integrations/roadside/df-channel.md#answer-agent-questions)
+appear in a chat at the bottom right. Minimize it to keep a count of pending
+questions. Open-ended questions have a text box. For fixed choices, use
+radio buttons to pick one answer or checkboxes to pick several. **Agent
+recommends** marks suggested answers without selecting them. Switch between
+questions without losing drafts or selections. Send a reply
+with **Send reply** or Ctrl+Enter. A reply via `df-channel answer` clears
+the same notification on the next poll, normally within five seconds.
+Use `df-channel ask` once per question. Claude lanes can also
+[mirror native choice prompts](integrations/roadside/df-channel.md#mirror-native-claude-questions)
+from a bound session. Choosing an answer there clears the matching popup.
+Dashboard replies reach the lane through DF and leave the native dialog
+open. For ordinary CLI conversations the agent records your reply against
+the question ID. Chat replies never grant job scope.
+
+The final reply or decision closes its popup. Both share sound settings.
+**Approvals** shows the pending count across enabled projects on every run.
+New requests open a popup with a short two-note chime when the tab is visible.
+If your browser blocks autoplay, select **Enable sound** to hear a preview.
+**Mute sound** saves your preference in this browser. Routine dashboard
+updates and reopening the inbox stay quiet.
+
+Check the project, lane, job, scope, revision and files, then choose
+**Approve scope**, **Decline** or **Later**. Add an optional
+note for the lane and project lead. **Later** leaves the request pending.
+The inbox shows the last ten decisions. Each saved decision writes a receipt
+and queues notices for the lane and DF-orc-1 together.
+
+Use only on a trusted local account. Browser origin checks and per-request
+tokens protect against cross-site and stale submissions. Processes with
+access to the same account share its authority. Keep the port private.
+The lane checks the receipt and records the exact approved scope in its
+supervisor workflow. Existing holds, leases, checks, Git prompts, spending
+limits and delivery permissions remain in effect.
 
 ### Browse project files
 
@@ -1043,6 +1122,11 @@ integrations/roadside/df-channel --project "$project" --lane DF-orc-1 relay --co
 python3 -B -m dark_factory.supervisor "$project" agent1 agent2 agent3 agent4
 ```
 
+Use a [tracked scheduling clearance](integrations/roadside/df-channel.md#track-a-scheduling-clearance)
+when a specific job gets a slot. Assignments shows whether the recipient
+acknowledged it while the supervisor waits for a matching worker launch.
+Exhausted jobs keep their history and show the next recovery step.
+
 This service checks the PROJECT-LANE heartbeats every 30 seconds. A heartbeat
 over 90 seconds old is stale. After ten minutes of a continuous incident it
 contacts the lane once. After another ten minutes without progress, it asks
@@ -1055,6 +1139,11 @@ eligible assignments after refill delivery, the service sends an initial notice 
 refill directly to DF-orc-1, including lanes with only held jobs.
 The same refill or failed verification still idle ten minutes after
 escalation gets one follow-up per ID without replaying the controller hook.
+For a failed stage, a later direct coordinator message can start a new
+ten-minute check. Include the full queue receipt or delivered escalation ID.
+If the stage and its repair still show no progress, DF reports the latest
+matching message once to DF-orc-1 with the stage owner and acknowledgement
+status. The alert preserves the retry limit and never starts a worker.
 When all unfinished jobs are on manifest hold and at least one is staged,
 the lead receives one reminder after ten minutes to review the reservation.
 A ready job held solely by an explicit manifest blocker gets a separate

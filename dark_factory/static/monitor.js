@@ -5,7 +5,7 @@ const groups = [
   ["To do", ["pending", "ready"], "No queued tasks"],
   ["Current", ["running", "delivering"], "No tasks in progress"],
   ["Needs attention", ["awaiting-supervisor", "review", "revision-required", "awaiting-approval", "accepted", "blocked", "interrupted"], "No tasks waiting for attention"],
-  ["Done", ["delivered"], "No delivered tasks"],
+  ["Done", ["delivered", "completed"], "No finished tasks"],
   ["Cancelled", ["cancelled"], ""],
 ];
 let snapshot;
@@ -58,7 +58,7 @@ const sectionHelp = {
   "To do": "Tasks that are pending or ready for a worker in this run.",
   "Current": "Tasks recorded as running or delivering. Use the heartbeat to check worker activity.",
   "Needs attention": "Tasks awaiting a decision, review, fix, approval or delivery, including blocked and interrupted attempts.",
-  "Done": "Tasks delivered to their configured destination, which can be an integration branch.",
+  "Done": "Delivered tasks and verified assignments reconciled after reaching local main. Reconciliation records completion without granting delivery approval.",
   "Cancelled": "Tasks closed without delivery.",
   "Assignment": "Who owns the selected task, where they work, and what they must produce.",
   "Workers": "Launch history, worker selection and review rounds for this task.",
@@ -234,6 +234,7 @@ function renderDetail(state = snapshot) {
     ["Reviewer", attempt?.review?.reviewer], ["Decision", attempt?.review?.decision],
     ["Approved by", attempt?.approval?.approver],
     ["Approval", task.status === "awaiting-approval" ? "Awaiting approval" : undefined],
+    ["Reconciled on main", task.assignment_completion?.proof?.verified_head, "code"],
     ["Delivered revision", delivered?.promoted_identity, "code"], ["Verified", delivered ? String(delivered.verified) : undefined],
   ])));
   if (task.attempts.length) {
@@ -282,7 +283,9 @@ function render(state) {
     selected = (tasks.find((task) => ["running", "delivering"].includes(task.status)) || tasks[0])?.spec.id;
   }
   const done = tasks.filter((task) => task.status === "delivered").length;
-  panelSummary("selected-run", `${project.name} · ${done}/${tasks.length} delivered`);
+  const reconciled = tasks.filter(task => task.status === "completed").length;
+  panelSummary("selected-run", `${project.name} · ${done}/${tasks.length} delivered` +
+    (reconciled ? ` · ${reconciled} reconciled` : ""));
   byId("project-id").textContent = project.id + " · revision " + project.revision;
   byId("project-name").textContent = project.name;
   byId("outcome").textContent = project.outcome;
@@ -318,7 +321,8 @@ async function refreshFlows() {
   try {
     const response = await fetch(factoryUrl("/api/flows"), {cache: "no-store", signal: AbortSignal.timeout(10000)});
     if (!response.ok) throw new Error("Flow status unavailable");
-    renderFlows((await response.json()).flows);
+    const {flows, activity} = await response.json();
+    renderFlows(flows, activity);
   } catch {
     refreshControllerBeats([]);
     // Flow state is independent of the run journal and may no longer be current.
@@ -347,7 +351,8 @@ async function refresh() {
     if (typeof renderHumanQA === "function") renderHumanQA(state);
     connection.textContent = (typeof qaAccess !== "undefined" && qaAccess.authorized)
       ? "Live · QA actions" : (typeof verdictEnabled !== "undefined" && verdictEnabled)
-        ? "Live · operator feedback" : "Live · read-only";
+        ? "Live · operator feedback" : document.getElementById("approval-inbox")?.hidden === false
+          ? "Live · scope approvals" : "Live · read-only";
     connection.classList.add("live");
     notice.hidden = true;
   } catch (error) {

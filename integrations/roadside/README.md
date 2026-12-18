@@ -7,19 +7,21 @@ usage: pwq [-C CHECKOUT] check | test NAME... | gate | build | walk | list [--sh
 
 # The Roadside kit: build and playtest queue, walks and run helpers
 
-The kit connects project worktrees to the generic queue and the local run journal.
-Set `DF_FACTORY` to the repository root, `DF_GAME` to your project checkout,
-`DF_WT` to its worktree directory and `DF_DOCS` to its reviews directory.
+Everything a real Roadside-Picnic factory run uses lives in the Dark Factory
+repository (it moved here from agentic-tooling on 2026-12-06, so the repository and its ZIP are
+complete without it; agentic-tooling keeps forwarders at the old paths):
 
 | File | What it is |
 |---|---|
 | `pwq`, `sccache-deps` | Legacy symlink to [the generic queue](../../queue/README.md), and the Roadside dependency-cache wrapper. The Roadside driver lives in `../../queue/drivers/roadside.py` (this page). |
-| `walk/` | The scripted playtest `pwq walk` runs: [walk/README.md](walk/README.md). Supply the X11 input and capture helpers via `X11_APP_SCREENSHOT`. |
+| `walk/` | The scripted playtest `pwq walk` runs: [walk/README.md](walk/README.md). Its X11 input and capture helpers are agentic-tooling's `media/x11-app-screenshot` (`walk/x11_tools.py`: `X11_APP_SCREENSHOT`, the installed copy, then the ZIP's `extras/` snapshot). |
 | `df-stream`, `df-launch`, `df-note`, `df-close`, `df_common.py` | Start a run, launch a watched worker, journal a line, record the close-out (below). |
 | [`df-retire`](df-retire.md) | [Retire delivered task worktrees](#automatic-worktree-cleanup) after their commits reach local main. |
 | [`df-flow`](df-flow.md) | Schedule approved dependent jobs through review and integration verification. |
 | [`df-lanes`](df-lanes.md) | Prepare separate `agentN` integration branches and flow manifests within one project budget. |
-| [`df-stage-repair`](df-flow.md#repair-failed-integration-verification) | Prepare a reviewed fix after a failed `build`, `test`, `gate` or final `verify`, with `--follow-up` for supervised repairs of later failures. |
+| [`df-withdraw-reviewed`](df-flow.md#withdraw-a-reviewed-candidate) | Close a cancelled, reviewed candidate before staging and release its reservation. |
+| [`df-release-included`](df-flow.md#release-a-reviewed-job-delivered-inside-another-job) | End a held, reviewed job whose exact commit was verified and delivered inside another job, and release its reservation. |
+| [`df-stage-repair`](df-flow.md#repair-failed-integration-verification) | Prepare a reviewed fix after a failed `build`, `test`, `gate`, final `verify` or an operator-cancelled batch test. Use `--follow-up` for supervised repairs of later failures. |
 | [Supervisor escalation](df-escalation.md) | Notify a bound supervisor about new or changed blocked jobs. |
 | [`df-task`](df-task.md), [`df-pool`](df-pool.md) | Start a linked Git task or replenish a bounded pool of pre-approved independent tasks. |
 | `wav-bands` | Compare the audio of two walks. |
@@ -117,7 +119,8 @@ Build and walk jobs retain Cargo's artifact records in `cargo.jsonl`.
   default since 2026-12-05: the release profile's single codegen unit and thin
   LTO made `cargo test` take 16 of the gate's 17 minutes; playtest runs the same
   tests at the same optimization level, and `--profile release` is the shipping
-  profile check, run once on the merged main before the user pushes): `cargo fmt -- --check`, `cargo clippy -- -D warnings`, then every
+  profile check, run once on the merged main before the user pushes (user ruling
+  2026-12-05)): `cargo fmt -- --check`, `cargo clippy -- -D warnings`, then every
   test of every target (ignored ones stay ignored). It stops at the first
   failing step; the result JSON carries `tests` (passed, failed, ignored) and
   the log ends with a `gate passed:` line. A release target adds roughly 15 GB
@@ -203,12 +206,12 @@ See the [walker step syntax](walk/README.md) for regex and timeout details.
 
 `df-stream NAME --outcome TEXT --checks a,b,c --artifacts f1,f2 --scope TEXT
 [--brief PATH] [--title TEXT] [--worker HANDLE] [--model ID] [--reasoning-effort LEVEL] [--agent-id N] [--kind TAG ...]` (beside `pwq`; needs a clean main checkout on
-`main`) creates the worktree `$DF_WT/NAME` and branch `NAME` from
+`main`) creates the worktree `~/.local/share/dark-factory/worktrees/NAME` and branch `NAME` from
 the game's current main, writes the run folder
-`$DF_DOCS/<date>-NAME-factory`
+`~/.local/share/dark-factory/projects/roadside/reviews/<date>-NAME-factory`
 (`project.json`, `handoffs/01-claim.json`, `02-workspace-ready.json`), runs `init`,
 records the claim and workspace preparation, and prints the paths. It starts no
-worker: write the brief (default `$DF_WT/briefs/NAME.md`) and spawn the worker
+worker: write the brief (default `DF_WT/briefs/NAME.md`) and spawn the worker
 yourself. Supply the verified worker model ID and effort, or annotate the attempt once the worker runtime reports them. Close-out (candidate, review, approve, merge, deliver, `rebase`) stays
 by hand, see the `dark-factory` skill. Repeat `--kind TAG` to record task kinds for performance grouping.
 
@@ -222,6 +225,10 @@ Without `DF_DOCS`, it looks up the task in the local run registry and writes onl
 If the run has yet to start or more than one matches, the command reports the project information it found.
 Set `DF_DOCS` to the intended project's reviews directory to select the newest matching run there.
 
+`df-note NAME "why" --write-scope PATH [--write-scope PATH] [--apply]` declares which files an open run writes, so
+flow jobs on other files stop waiting for it. It previews unless `--apply` is given. See
+[standalone write scopes](df-flow-admission.md#standalone-write-scopes).
+
 Under a file lock the helpers write `NN-label.json.tmp`, record it, then rename to `NN-label.json`
 only on success. Only exit code 1 with a last non-empty stderr line starting with `dark_factory: `
 and no Python traceback counts as a refusal: remove the temporary file, report the reason and exit nonzero.
@@ -233,7 +240,7 @@ the interrupted recorder has stopped, compare the file
 with `run/events.json`: if committed, rename it; otherwise record its exact event and rename it after
 acceptance (reconstruct partial files first). Use it, in the
 same step as the work, for a worker dispatched or replaced (runtime, model, brief), a fix round, a check, gate or walk
-job id and its result, and each independent review (reviewer, model, verdict, report path). The
+job id and its result, and each independent review (reviewer, model, verdict, report path). User ruling 2026-12-05: the
 journal must show the real work; see the `dark-factory` skill.
 
 For each independent review round, record the structured result as it happens:
@@ -419,8 +426,9 @@ separate launch record in the same attempt and retains the wrapper's JSON
 receipt, cost, cap and report paths. Reviewer fallbacks use read-only tools at
 `xhigh` effort and the same $5 cap.
 
-Set `DF_DOCS` and `DF_WT` for the project as with other launches. Point
-`DF_LAUNCH_CLAUDE_API` to an approved local wrapper before any API launch.
+Set `DF_DOCS` and `DF_WT` for the project as with other launches. The launcher
+calls `$HOME/.local/bin/claude-api-run`
+by default. `DF_LAUNCH_CLAUDE_API` selects another wrapper executable for testing.
 The wrapper owns authentication and budget enforcement. The `claude` runtime
 continues to use the subscription.
 
@@ -504,7 +512,7 @@ peak/mean ratio inside the stem's band (the insect bed read 3.0 / 3.2 / 2.8 over
 main and 1.3 flat once gated), and pick pairs where the control and the change are the only difference: a place with
 only the stem (the Zone at X 172.7 Z 199.2: must read the same as main) and a place without anything else (Harmont).
 
-## Priority and consolidation
+## Priority and consolidation (user ruling 2026-12-05)
 
 The highest priority in the queue is the build or playtest with the most changes;
 single features are consolidated, and fewer than 5 changes is a candidate for
@@ -571,20 +579,28 @@ the full game, a production queue, or a GPU.
 ## Automatic worktree cleanup
 
 Run these commands from the installed kit on a Linux host with a systemd user
-manager. Set `repo` to the primary checkout. Review the dry run before enabling
-the timer for that repository. The timer checks for merges every five minutes,
-including merges performed outside DF. Keep this kit in place while enabled.
+manager. Review the preview first. One timer discovers registered Git
+repositories on every sweep, including projects added later. It runs one
+minute after activation and five minutes after the previous run finishes.
+Keep the kit in place while enabled.
+
+The optional daily timer runs the same cleanup at 04:00 local time with
+a detailed [findings report](df-retire.md#daily-findings). It catches up
+after downtime. Both services use the same lock. Enable either schedule
+or both, according to how soon merged checkouts should disappear.
 
 ```sh
-repo=/absolute/path/to/primary/checkout
-./df-retire --repo "$repo"
-systemctl --user link "$PWD/df-retire@.service" "$PWD/df-retire@.timer"
+./df-retire --all --verbose
+./df-retire --all --daily-report
+systemctl --user link "$PWD/df-retire.service" "$PWD/df-retire.timer"
+systemctl --user link "$PWD/df-retire-daily.service" "$PWD/df-retire-daily.timer"
 systemctl --user daemon-reload
-timer=$(systemd-escape --path --template=df-retire@.timer "$repo")
-systemctl --user enable --now "$timer"
-journalctl --user -u "${timer%.timer}.service" -n 20
+systemctl --user enable --now df-retire.timer df-retire-daily.timer
+journalctl --user -u df-retire.service -u df-retire-daily.service -n 20
 ```
 
-Disable with `systemctl --user disable --now "$timer"`. Other schedulers can
-run `df-retire --repo "$repo" --apply` after a merge. See [eligibility and
-exclusions](df-retire.md). Branches and DF evidence remain available.
+Disable either timer with `systemctl --user disable --now TIMER_NAME`. A separate
+scheduler can run `df-retire --all --apply` after a merge. For one repository
+use `--repo "$repo"` instead of `--all`. The per-repository template units
+remain available. Before switching, preserve any [standing grant](df-retire.md)
+and disable overlapping timers. Branches and DF evidence remain available.

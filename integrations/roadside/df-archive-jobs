@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Archive inactive records omitted from an offline flow's current manifest."""
+import argparse
+from contextlib import nullcontext
+import json
+import os
+import tempfile
+from pathlib import Path
+import sys
+
+import df_flow as flow
+from dark_factory.state import require
+
+
+def repair_duplicate(path, raw, manifest, target, name, apply):
+    group = manifest["group"]
+    require(not target.is_symlink(), "refusing symlinked state")
+    original = target.read_bytes()
+    state = json.loads(original.decode("utf-8"), object_pairs_hook=flow.json_object)
+    require(name in state.get("archived_jobs", {}) and name in state["jobs"],
+            "expected a duplicate archived job")
+    job = state["jobs"][name]
+    flow.validate_record(job)
+    require(job.keys() == flow.new_job().keys() and job["phase"] == "ready"
+            and job["attempt"] == 0 and job["revision"] == ""
+            and job["reason"] == f"existing run {name}" and name not in state.get("leases", {}),
+            "duplicate is not an unleased, unstarted existing run")
+    del state["jobs"][name]
+    flow.validate_state(state, group)
+    flow.validate_reload(manifest, state["target"], state)
+    result = dict(group=group, duplicate=name, applied=apply)
+    if apply:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix="state.before-repair-",
+                                         suffix=".json", delete=False) as backup:
+            backup.write(original)
+            backup.flush()
+            os.fsync(backup.fileno())
+        flow.sync_directory(target.parent)
+        require(path.read_bytes() == raw and target.read_bytes() == original, "inputs changed")
+        flow.save_state(target, state)
+        result["backup"] = backup.name
+    return result
+
+
+def archive(path, apply, duplicate=None):
+    registry = flow.RunRegistry()
+    raw = path.read_bytes()
+    manifest = flow.read_manifest(path)
+    group = manifest["group"]
+    root = registry.root / "flows"
+    target = root / group / "state.json"
+    controller = flow.controller_lock(registry, group) if apply else nullcontext()
+    with controller, flow.flow_state_lock(root):
+        if duplicate is not None:
+            return repair_duplicate(path, raw, manifest, target, duplicate, apply)
+        state = flow.load_state(target, group)
+        flow.validate_reload(manifest, state["target"], state)
+        keep = {job["name"] for job in manifest["jobs"]}
+        names = state["jobs"].keys() - keep
+        require(not names.intersection(state.get("leases", {})), "removed job still leased")
+        for name in names:
+            job = state["jobs"][name]
+            require(not job.get("uncertain_dispatch") and "in_flight" not in job
+                    and (job["phase"] in flow.TERMINAL or
+                         (job["phase"] == "ready" and not job["attempt"])),
+                    f"job still pending: {name}")
+        if apply and names:
+            require(path.read_bytes() == raw and state == flow.load_state(target, group), "inputs changed")
+            history = state.setdefault("archived_jobs", {})
+            require(not names.intersection(history), "archive conflict")
+            for name in sorted(names):
+                history[name] = state["jobs"].pop(name)
+            flow.save_state(target, state)
+        return dict(group=group, archived=len(names), applied=apply)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--repair-duplicate", metavar="NAME",
+                        help="only remove an unstarted existing-run duplicate of an archived job")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(archive(args.manifest, args.apply, args.repair_duplicate)))
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:
+        sys.exit(f"df-archive-jobs: {error}")
