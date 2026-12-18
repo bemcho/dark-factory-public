@@ -1,0 +1,10 @@
+[Unit]
+Description=Check registered Dark Factory projects for merged worktrees
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

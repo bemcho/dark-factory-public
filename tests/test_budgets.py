@@ -15,7 +15,7 @@ from dark_factory import budgets
 
 
 CLI = Path(__file__).resolve().parents[1] / "integrations/roadside/df-budget"
-BOOT = "12345678-1111-4123-8123-123456789abc"
+BOOT = "2e614a5d-5751-4fd7-8ba8-d5f531f53b4a"
 
 
 class BudgetTests(unittest.TestCase):
@@ -153,7 +153,7 @@ class BudgetTests(unittest.TestCase):
     def test_reboot_invalidates_leases_even_if_clock_value_is_earlier(self):
         self.fake_host()
         old = budgets.reserve("a", self.root, {"cpu": 8})
-        self.boot.return_value = "12345678-2222-4123-8123-123456789abc"
+        self.boot.return_value = "a0c3f81d-576b-4e6f-ad17-0d8c8953e593"
         self.clock.return_value = 4 * 10**9
         self.assertEqual(budgets.foreign_reservations(None, self.root), {})
         with self.assertRaisesRegex(budgets.BudgetError, "unknown or expired"):

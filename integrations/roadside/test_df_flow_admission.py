@@ -295,7 +295,7 @@ class FlowAdmissionTests(BudgetFixture):
                          "(declared scope held by writer/one)")
         self.assertNotIn("two", reader.state.get("leases", {}))
         second["write_scope"] = ["src/other"]
-        with patch.object(reader, "journal_writers", return_value=[("manual-task", main)]):
+        with patch.object(reader, "scope_writers", return_value=[resources.JournalWriter("manual-task", main)]):
             self.assertIn("manual-task", reader.worker_admission(manifest, second, claim=True))
         self.assertEqual(reader.worker_admission(manifest, second, claim=True), "")
         self.assertEqual(flow.load_state(reader.path, "reader")["leases"]["two"]["write_scope"], ["src/other"])
@@ -505,7 +505,7 @@ class FlowAdmissionTests(BudgetFixture):
             with self.subTest(key=key), patch.dict(obj, {key: value}):
                 blocked()
         checkout = Path(record["spec"]["cwd"])
-        with patch.object(requester, "journal_writers", return_value=[("manual-task", checkout)]):
+        with patch.object(requester, "scope_writers", return_value=[resources.JournalWriter("manual-task", checkout)]):
             blocked()
         (checkout / "dirty.txt").touch()
         blocked()
@@ -566,7 +566,7 @@ class FlowAdmissionTests(BudgetFixture):
                               requester.worker_admission(manifest, job, claim=True))
         peer.save()
         checkout = Path(spec["cwd"])
-        with patch.object(requester, "journal_writers", return_value=[("manual-task", checkout)]):
+        with patch.object(requester, "scope_writers", return_value=[resources.JournalWriter("manual-task", checkout)]):
             self.assertIn("undeclared Git write scope of peer/reviewed",
                           requester.worker_admission(manifest, job, claim=True))
         (checkout / "dirty.txt").touch()
@@ -585,7 +585,7 @@ class FlowAdmissionTests(BudgetFixture):
         self.assertIn("undeclared Git write scope of peer/reviewed",
                       requester.worker_admission({"group": "requester"}, job, claim=True))
 
-    def repair_fixture(self, *, dry_run=False, phases=None, failed_phase="test", last_merge=True):
+    def repair_fixture(self, *, dry_run=False, phases=None, failed_phase="test", last_merge=True, cancelled=False):
         owner, member, banners, fix = "m012-frame", "m014-atlas", "m019-banners", "steam-fix"
         controller = self.controller("demogame-agent1", dry_run=dry_run)
         manifest = self.manifest("demogame-agent1", owner, member, banners, fix)
@@ -626,13 +626,19 @@ class FlowAdmissionTests(BudgetFixture):
                                result=dict(id=ident, revision=head, state="failed" if i == failure_index else "passed")))
         failure = f"{owner}: pwq failed: steam regression"
         failed_id = checks[-1]["result"]["id"]
+        receipt = self.root / "roadside-queue" / failed_id / "job.json"
+        receipt_fields = dict(kind=failed_phase, checkout=checkout, error="steam regression")
+        if cancelled:
+            failure = f"{owner}: pwq interrupted: cancelled"
+            checks[-1].update(submission_key=failed_id, queue_home=str(receipt.parent.parent))
+            checks[-1]["result"]["state"] = "interrupted"
+            receipt_fields.update(submission_key=failed_id, resource_group=manifest["group"], ended=1,
+                                  error="cancelled")
         records[owner].update(phase="blocked", reason=failure, revision=head,
                               job_id=failed_id, phase_index=failure_index, queue_cwd=checkout)
         records[member].update(phase="blocked", reason=failure, queue_cwd=jobs[member]["cwd"])
-        receipt = self.root / "roadside-queue" / failed_id / "job.json"
         receipt.parent.mkdir(parents=True, exist_ok=True)
-        receipt.write_text(json.dumps(checks[-1]["result"] | dict(kind=failed_phase, checkout=checkout,
-                                                                error="steam regression")))
+        receipt.write_text(json.dumps(checks[-1]["result"] | receipt_fields))
         records[banners].update(phase="stage", reason="review PASS", revision="c" * 40,
                                 spec=flow.identity(jobs[banners]), attempt=1)
         subprocess.run(["git", "init", "--quiet", jobs[banners]["cwd"]], check=True, capture_output=True)
@@ -657,6 +663,24 @@ class FlowAdmissionTests(BudgetFixture):
         self.assertEqual(saved["jobs"][fix["name"]]["spec"]["repair_for"], "m012-frame")
         self.assertEqual(saved["jobs"][banners]["phase"], "stage")
         self.assertEqual(saved["leases"][banners], lease)
+        self.assertEqual(saved["stage_batch"], batch)
+
+    def test_scoped_repair_worker_requires_cancelled_test_evidence(self):
+        controller, manifest, fix, banners = self.repair_fixture(cancelled=True)
+        batch = controller.state["stage_batch"]
+        check = batch["checks"][-1]
+        check["result"]["state"] = "failed"
+        messages = controller.tick(manifest, "integration")
+        self.assertIn("inconsistent saved test receipt evidence", "\n".join(messages))
+        self.assertNotIn(fix["name"], controller.state["leases"])
+        self.action.assert_not_called()
+
+        check["result"]["state"] = "interrupted"
+        controller.tick(manifest, "integration")
+        self.action.assert_called_once()
+        saved = flow.load_state(controller.path, manifest["group"])
+        self.assertEqual(saved["jobs"][fix["name"]]["phase"], "working")
+        self.assertEqual(saved["jobs"][banners]["phase"], "stage")
         self.assertEqual(saved["stage_batch"], batch)
 
     def test_scoped_repair_uses_only_proven_local_legacy_reservations(self):
@@ -690,7 +714,7 @@ class FlowAdmissionTests(BudgetFixture):
         self.assertIn(unproven, controller.worker_admission(manifest, ordinary, claim=True))
         with patch.dict(record["spec"], target="different"):
             self.assertIn(unproven, controller.worker_admission(manifest, repair, claim=True))
-        with patch.object(controller, "journal_writers", return_value=[("active", checkout)]):
+        with patch.object(controller, "scope_writers", return_value=[resources.JournalWriter("active", checkout)]):
             self.assertIn(unproven, controller.worker_admission(manifest, repair, claim=True))
         dirty = checkout / "dirty.txt"
         dirty.touch()
@@ -800,12 +824,12 @@ class FlowAdmissionTests(BudgetFixture):
         self.assertNotIn(name, controller.state["leases"])
         self.action.assert_not_called()
 
-    def writer_run(self, cwd, group, *, register=True):
+    def writer_run(self, cwd, group, *, register=True, delivery=None, checks=None):
         registry_run = self.root / "external" / group / "2026-01-01-manual-factory" / "run"
         store = RunStore(registry_run)
-        task = dict(id="manual", depends_on=[], checks=["test"], workspace=cwd, artifacts=["file"],
-                    delivery=dict(adapter="files", source=cwd, destination=str(self.root / "out"),
-                                  expected_base=None))
+        task = dict(id="manual", depends_on=[], checks=checks or ["test"], workspace=cwd, artifacts=["file"],
+                    delivery=delivery or dict(adapter="files", source=cwd, destination=str(self.root / "out"),
+                                              expected_base=None))
         store.append(dict(type="init", project=dict(id="manual", name="Manual", outcome="Fixture",
                                                     revision="1", inputs={}, scope="local", budget={},
                                                     approval_policy="explicit", tasks=[task],
@@ -813,6 +837,43 @@ class FlowAdmissionTests(BudgetFixture):
         if register:
             self.registry.register(registry_run)
         return store, dict(task_id="manual", attempt_id="manual-attempt-1")
+
+    def test_native_candidate_releases_writer_until_coordinated_rebase(self):
+        controller = self.controller("local", dry_run=True)
+        manifest = self.manifest("local", "next")
+        job = manifest["jobs"][0]
+        job.update(write_scope=["src/other"], resources={})
+        controller.state["jobs"]["next"] = flow.new_job()
+        main, linked = self.root / "main", Path(job["cwd"])
+        subprocess.run(["git", "init", "-q", str(main)], check=True)
+        flow._git(main, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                  "commit", "--allow-empty", "-m", "base")
+        flow._git(main, "worktree", "add", "-b", "next", str(linked))
+        delivery = dict(adapter="git", source=str(main), destination=str(self.root / "out"),
+                        expected_base="a" * 40, branch="native", target_branch="main")
+        checks = ["check", "review", "integration"]
+        store, attempt = self.writer_run(str(main), "external", delivery=delivery, checks=checks)
+        store.append(dict(type="claim", worker="native", **attempt))
+
+        def wait():
+            return controller.worker_admission(manifest, job, claim=False)
+
+        blocked = f"waiting for undeclared Git write scope of manual in {main}"
+        self.assertEqual(wait(), blocked)
+        pin = flow._git(main, "rev-parse", "HEAD")
+        evidence = dict(check_id="check", candidate_identity=pin, method="check", result="pass",
+                        reference="check.log", source="queue", timestamp="2026-01-01T10:00:00Z")
+        store.append(dict(type="candidate", identity=pin, evidence=[evidence], **attempt))
+        self.assertEqual(wait(), "")
+        with self.assertRaisesRegex(ValueError, "Required acceptance evidence"):
+            store.append(dict(type="review", identity=pin, delivery=delivery, reviewer="independent",
+                              decision="accept", checks=dict.fromkeys(checks, "pass"), **attempt))
+        store.append(dict(type="rebase", expected_base="b" * 40, reason="target advanced", **attempt))
+        self.assertEqual(wait(), blocked)
+        task = store.snapshot()["tasks"]["manual"]
+        self.assertEqual(task["current_attempt"], attempt["attempt_id"])
+        self.assertEqual(task["attempts"][-1]["superseded"][0]["candidate"]["identity"], pin)
+        self.action.assert_not_called()
 
     def test_repair_rechecks_peer_checkout_intent_after_the_journal_scan(self):
         controller, manifest, fix, banners = self.repair_fixture()
@@ -1206,7 +1267,7 @@ class FlowAdmissionTests(BudgetFixture):
         journal = f"waiting for undeclared Git write scope of manual-test in {manual}"
         with (patch.object(flow, "scope_repository", return_value=repository),
               patch.object(resources, "scope_repository", return_value=repository),
-              patch.object(local, "journal_writers", return_value=[("manual-test", manual)]),
+              patch.object(local, "scope_writers", return_value=[resources.JournalWriter("manual-test", manual)]),
               patch.object(flow, "flow_state_lock") as lock):
             messages = local.tick(manifest, "integration")
             self.assertEqual(local.worker_admission(manifest, job, claim=False), path)

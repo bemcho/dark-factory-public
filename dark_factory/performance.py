@@ -630,3 +630,4 @@ def board_performance(catalog, run_id, scope):
                 record["ratings"] = choices
     return {"overall": finish_rows(overall), "by_kind": finish_rows(kinds), "details": details,
             "runs_read": runs_read, "unavailable": unavailable, "error": description["error"]}
+

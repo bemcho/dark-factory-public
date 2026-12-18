@@ -62,7 +62,7 @@ def included(repo, revision, tasks, refs):
     except (ValueError, OSError):
         return rows
     for run, task in tasks:
-        if task["status"] in ("ready", "pending", "cancelled"):
+        if task["status"] in ("ready", "pending", "cancelled", "completed"):
             continue
         git = task["git"]
         candidate = git["candidate"]

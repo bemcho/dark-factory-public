@@ -38,10 +38,10 @@ class DfSyncTests(unittest.TestCase):
         self.todo.write_text(self.original)
         self.manifest = {
             "integration": str(self.integration), "todo": str(self.todo),
-            "jobs": [{"id": "B008", "name": "b008-report"}, {"id": "B009", "name": "b009-other"}],
+            "jobs": [{"id": "B008", "name": "b008-vigil"}, {"id": "B009", "name": "b009-other"}],
         }
         self.state = {"group": "fixture", "jobs": {
-            "b008-report": {"phase": "verified", "reason": "", "updated": 1,
+            "b008-vigil": {"phase": "verified", "reason": "", "updated": 1,
                            "attempt": 1, "revision": "abc123"},
             "b009-other": {"phase": "blocked", "reason": "waiting on input", "updated": 1,
                            "attempt": 1, "revision": ""},
@@ -55,7 +55,7 @@ class DfSyncTests(unittest.TestCase):
         changed = df_sync.sync(self.manifest, self.state)
         self.assertEqual(changed, 2)
         result = self.todo.read_text()
-        self.assertIn("**[task/b008-report]** **B008** Keep the prose exactly. Manually edited.", result)
+        self.assertIn("**[task/b008-vigil]** **B008** Keep the prose exactly. Manually edited.", result)
         self.assertIn("<!-- df-flow: verified abc123 -->", result)
         self.assertIn("**[agent-1]** **[task/b009-other]** **B009** Keep another item.", result)
         self.assertIn("<!-- df-flow: blocked waiting on input -->", result)

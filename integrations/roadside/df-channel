@@ -11,7 +11,7 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from dark_factory import channel, tooling_requests
+from dark_factory import activity, approvals, channel, clearances, questions, tooling_requests
 
 
 class Parser(argparse.ArgumentParser):
@@ -71,6 +71,64 @@ def main():
     send.add_argument("--to", required=True, metavar="LANE|all")
     send.add_argument("--once", metavar="KEY", help="reuse an identical prior notice for this sender and recipient")
     send.add_argument("text")
+    report = commands.add_parser("activity", help="report current work outside a registered run", allow_abbrev=False)
+    clear_report = commands.add_parser("activity-clear", help="clear one report from this lane", allow_abbrev=False)
+    for command in (report, clear_report):
+        command.add_argument("--owner", required=True, help="identifier of the person or agent doing the work")
+        command.add_argument("--task", required=True, help="stable task identifier")
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON")
+    report.add_argument("--status", required=True, choices=activity.STATUSES)
+    report.add_argument("--ttl-minutes", type=int, default=activity.DEFAULT_TTL_MINUTES, metavar="N",
+                        help=f"expiry in minutes (default {activity.DEFAULT_TTL_MINUTES}, "
+                             f"range 1–{activity.MAX_TTL_MINUTES})")
+    report.add_argument("note", help="one printable line for the dashboard")
+    question = commands.add_parser("ask", help="ask the operator a question without requesting approval")
+    question.add_argument("--key", required=True, help="stable key for this question")
+    question.add_argument("--option", action="append", default=[], help="repeat for each offered answer")
+    question.add_argument("--multiple", action="store_true", help="allow more than one selection")
+    question.add_argument("--recommend", action="append", type=int, default=[], metavar="N",
+                          help="mark option N (starting at 1) as recommended")
+    question.add_argument("text")
+    mirror = commands.add_parser("question-watch", help="mirror new questions from one bound Claude session")
+    mirror.add_argument("--claude-transcript", required=True, metavar="ABSOLUTE_JSONL")
+    pending = commands.add_parser("questions", help="list pending questions or read a reply")
+    pending.add_argument("--all", action="store_true", help="include closed questions")
+    pending.add_argument("--id", help="look up one question including its answer")
+    answer = commands.add_parser("answer", help="record an explicit operator reply")
+    answer.add_argument("id")
+    answer.add_argument("--pick", action="append", type=int, default=[], metavar="N",
+                        help="select option N (starting at 1), repeat for multiple choices")
+    answer.add_argument("text", nargs="?", default="")
+    cancel = commands.add_parser("question-withdraw", help="withdraw an obsolete question")
+    cancel.add_argument("id")
+    cancel.add_argument("reason")
+    ask = commands.add_parser("request-approval", help="ask the dashboard owner for one job scope")
+    ask.add_argument("--for-lane", help="target lane for lead or maintenance requests")
+    ask.add_argument("--job", required=True)
+    ask.add_argument("--key", required=True)
+    ask.add_argument("--revision", required=True)
+    ask.add_argument("--path", action="append", required=True)
+    ask.add_argument("scope")
+    decisions = commands.add_parser("approvals", help="list pending approvals or verify a receipt")
+    decisions.add_argument("--all", action="store_true", help="include closed requests")
+    decisions.add_argument("--id", help="look up one request including its decision")
+    withdraw = commands.add_parser("approval-withdraw", help="withdraw a stale pending request")
+    withdraw.add_argument("id")
+    withdraw.add_argument("reason")
+    grant = commands.add_parser("clearance", help="track scheduling until a named job starts", allow_abbrev=False)
+    grant.add_argument("--to", required=True, metavar="LANE")
+    grant.add_argument("--job", required=True)
+    grant.add_argument("--key", required=True)
+    grant.add_argument("note")
+    listing = commands.add_parser("clearances", help="list pending scheduling notices")
+    listing.add_argument("--all", action="store_true", help="include started and closed notices")
+    start = commands.add_parser("clearance-start", help="lead confirms an approved standalone worker start", allow_abbrev=False)
+    start.add_argument("id")
+    for option in ("receipt", "group", "run", "launch"):
+        start.add_argument("--" + option, required=True)
+    close = commands.add_parser("clearance-close", help="report a blocker or withdrawal")
+    close.add_argument("id")
+    close.add_argument("note")
     inbox = commands.add_parser("inbox", help="read unacknowledged messages", allow_abbrev=False)
     mode = inbox.add_mutually_exclusive_group()
     mode.add_argument("--wait", action="store_true", help="block until unread messages arrive")
@@ -113,7 +171,7 @@ def main():
     clear = commands.add_parser("credit-clear", help="cancel a credit wait by ID")
     clear.add_argument("id")
     waits = commands.add_parser("credit-status", help="list scheduled and unacknowledged credit checks")
-    for subcommand in (send, inbox, history, ack, status, contact, credit, clear, waits, request, requests, update):
+    for subcommand in (send, question, pending, answer, cancel, ask, decisions, withdraw, grant, listing, close, inbox, history, ack, status, contact, credit, clear, waits, request, requests, update):
         subcommand.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                                 help="emit JSON")
     for subcommand in (inbox, history):
@@ -183,11 +241,19 @@ def main():
                     raise channel.ChannelError(lead.get("question") or f"Selected lead is {lead['selected']}")
                 lane = channel.PROJECT_OWNER
             return channel_relay.run(args.project, lane, hook, env, requests_only=args.requests_only)
+        if args.command == "question-watch":
+            from dark_factory import claude_questions
+            return claude_questions.watch(args.project, args.lane, args.claude_transcript)
         from dark_factory import credit_wait
         if args.command == "credit-watch":
             return credit_wait.watch_claude(args.project, args.lane, args.claude_transcript,
                                             args.backup, args.scope)
-        if args.command == "request":
+        if args.command == "activity":
+            result = activity.report(args.project, args.lane, args.owner, args.task, args.status, args.note,
+                                     ttl_minutes=args.ttl_minutes)
+        elif args.command == "activity-clear":
+            result = {"cleared": activity.clear(args.project, args.lane, args.owner, args.task)}
+        elif args.command == "request":
             result = tooling_requests.submit(args.project, args.lane, args.kind, args.text,
                                              key=args.key, blocking=args.blocking)
         elif args.command == "request-update":
@@ -214,6 +280,39 @@ def main():
         elif args.command == "credit-status":
             print(json.dumps(credit_wait.status(args.project, args.lane), indent=2))
             return 0
+        elif args.command == "ask":
+            result = questions.ask(args.project, args.lane, args.key, args.text, options=args.option,
+                                   multiple=args.multiple, recommended=args.recommend)
+        elif args.command == "questions":
+            channel.validate_lane(args.lane)
+            rows = questions.listing(args.project, args.all, ident=args.id)
+            print(json.dumps(rows, indent=None if args.json else 2, ensure_ascii=False))
+            return 0
+        elif args.command == "answer":
+            result = questions.finish(args.project, args.id, "answered", args.text, actor=args.lane, picks=args.pick)
+        elif args.command == "question-withdraw":
+            result = questions.finish(args.project, args.id, "withdrawn", args.reason, actor=args.lane)
+        elif args.command == "request-approval":
+            result = approvals.request(args.project, args.lane, args.for_lane or args.lane,
+                                       args.job, args.key, args.revision, args.path, args.scope)
+        elif args.command == "approvals":
+            channel.validate_lane(args.lane)
+            rows = approvals.listing(args.project, args.all, ident=args.id)
+            print(json.dumps(rows, indent=None if args.json else 2))
+            return 0
+        elif args.command == "approval-withdraw":
+            result = approvals.finish(args.project, args.id, "withdrawn", args.reason, actor=args.lane)
+        elif args.command == "clearance":
+            result = clearances.issue(args.project, args.lane, args.to, args.job, args.key, args.note)
+        elif args.command == "clearances":
+            channel.validate_lane(args.lane)
+            print(json.dumps(clearances.listing(args.project, args.all), indent=None if args.json else 2))
+            return 0
+        elif args.command == "clearance-start":
+            result = clearances.confirm_standalone(args.project, args.lane, args.id, args.receipt,
+                                                   args.group, args.run, args.launch)
+        elif args.command == "clearance-close":
+            result = clearances.finish(args.project, args.id, args.note, actor=args.lane)
         elif args.command == "send":
             result = channel.send(args.project, args.lane, args.to, args.text, once=args.once)
         elif args.command == "ack":
@@ -234,6 +333,10 @@ def main():
 
     if args.json:
         print(json.dumps(result))
+    elif args.command == "activity":
+        print(f"Reported {args.owner} · {args.task} · {args.status}")
+    elif args.command == "activity-clear":
+        print("Activity report cleared." if result["cleared"] else "No matching activity report from this lane.")
     elif isinstance(result, dict):
         print(result["id"])
     elif not print_cards(result):

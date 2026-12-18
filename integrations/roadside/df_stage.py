@@ -17,10 +17,15 @@ TERMINAL = {"passed", "failed", "interrupted"}
 SINGLE_REASON = "integration verification runs on the shared integration branch"
 LANE_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 LANE_LOCKS = ("lane.lock", "submit.lock")
+BUILTIN_DRIVERS = ("commands", "roadside")
 
 
 class MergeConflict(RuntimeError):
     """The locked merge preflight found a conflict before touching the checkout."""
+
+    def __init__(self, message, *, head=None, paths=()):
+        super().__init__(message)
+        self.head, self.paths = head, paths
 
 
 def repairable_failure(phases, index):
@@ -31,7 +36,7 @@ def repairable_failure(phases, index):
     return phase in ("build", "test", "gate") or phase == "verify" and index == len(phases) - 1
 
 
-def failed_batch_receipt_error(checks, phases, failure_index, head, ident):
+def failed_batch_receipt_error(checks, phases, failure_index, head, ident, failure_state):
     """Validate the saved queue summaries through the failed phase."""
     if not isinstance(checks, list) or len(checks) != failure_index + 1:
         return "batch must record exactly the saved verification checks through failure"
@@ -43,7 +48,7 @@ def failed_batch_receipt_error(checks, phases, failure_index, head, ident):
         if (not isinstance(job_id, str) or not re.fullmatch(r"[a-f0-9]{32}", job_id) or job_id in seen
                 or check.get("phase") != phase or submission.get("revision") != head
                 or submission.get("state") != "queued"
-                or check.get("result") != dict(id=job_id, revision=head, state="failed" if failed else "passed")
+                or check.get("result") != dict(id=job_id, revision=head, state=failure_state if failed else "passed")
                 or (failed and job_id != ident)):
             return f"batch has inconsistent saved {phase} receipt evidence"
         seen.add(job_id)
@@ -259,6 +264,9 @@ def _poll(manifest, entry, failure_phase, *, evidence=None):
             if reason != entry.get("queue_wait_reason", ""):
                 return {"queue_wait_reason": reason}
         return None
+    if (failure_phase == "repair" and entry.get("plan_origin")
+            and data.get("revision") != entry.get("revision")):
+        raise RuntimeError("pwq completed a different pinned revision")
     if data.get("state") != "passed":
         return _update(entry, phase=failure_phase, queue_wait_reason="",
                        reason=f"pwq {data.get('state')}: {data.get('error', '')}".strip())
@@ -283,7 +291,7 @@ def candidate_check(manifest, entry, checkout, run, task):
     if (any(data.get(key) != value for key, value in expected.items())
             or type(data.get("exit_code")) is not int or data["exit_code"] != 0):
         raise RuntimeError(f"candidate check {ident} does not prove a successful check of this pinned branch and task")
-    if data.get("driver") not in ("commands", "roadside"):
+    if data.get("driver") not in BUILTIN_DRIVERS:
         raise RuntimeError(f"candidate check {ident} has no supported task-linked driver")
     directory = data.get("job")
     if (not isinstance(directory, str) or not Path(directory).is_absolute() or Path(directory).name != ident
@@ -483,14 +491,17 @@ def stage_candidate(manifest, entry, job, *, branch=None, head=None):
         if head is not None and previous != head:
             raise RuntimeError("integration checkout moved before staging")
         # merge-tree computes the result without touching the checkout.
-        check = _git(integration, "merge-tree", "--write-tree", previous, revision, check=False)
+        check = _git(integration, "merge-tree", "--write-tree", "--name-only", "-z", previous, revision, check=False)
         if _git(source, "rev-parse", "HEAD").stdout.strip() != revision:
             raise RuntimeError("candidate checkout moved after review")
         if (_integration(manifest) != (integration, git_dir)
                 or _branch_head(integration, branch) != previous):
             raise RuntimeError("integration checkout moved before staging")
         if check.returncode == 1:
-            raise MergeConflict("merge conflict in integration preflight")
+            # First NUL record is the tree, followed by conflicted paths and a blank record.
+            files, separator, _ = check.stdout.partition("\0\0")
+            paths = files.split("\0")[1:] if separator else []
+            raise MergeConflict("merge conflict in integration preflight", head=previous, paths=paths)
         if check.returncode:
             raise RuntimeError("integration preflight failed: " + check.stderr.strip())
         merged = _git(integration, "merge", "--no-ff", "--no-edit", revision, check=False)
@@ -502,7 +513,7 @@ def stage_candidate(manifest, entry, job, *, branch=None, head=None):
         parents = _git(integration, "rev-list", "--parents", "-n", "1", commit).stdout.split()
         if len(parents) != 3 or parents[1:] != [previous, revision]:
             raise RuntimeError("integration did not create the expected no-ff merge commit")
-        if _git(integration, "rev-parse", f"{commit}^{{tree}}").stdout.strip() != check.stdout.partition("\n")[0]:
+        if _git(integration, "rev-parse", f"{commit}^{{tree}}").stdout.strip() != check.stdout.partition("\0")[0]:
             raise RuntimeError("integration merge tree differs from preflight")
     return integration, commit
 

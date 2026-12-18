@@ -1,5 +1,6 @@
 """Exercise retirement only against private repositories and a private registry."""
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -96,6 +97,139 @@ class RetirementTests(unittest.TestCase):
         return self.command(sys.executable, "-B", str(KIT / "df-retire"), "--repo",
                             str(repo or self.repo), "--verbose", *args, code=code)
 
+    def archive(self):
+        inventory = self.root / "pins.json"
+        inventory.write_text(json.dumps([{"repo": str(self.repo), "path": str(self.work),
+                                          "ref": "refs/heads/task/example", "sha": self.tip}]))
+        inventory.chmod(0o600)
+        return "--archive-inventory", str(inventory)
+
+    def test_pinned_history_preserves_retry_journals_and_the_branch(self):
+        self.git(self.repo, "merge", "--no-ff", "-m", "Land example", self.tip)
+        journals = {}
+        for folder in ("first", "retry"):
+            store, _ = self.init_run(run=self.root / folder / "run")
+            for phase in ("start", "end"):
+                outcome = {"outcome": "exited", "exit_code": 0, "seconds": 1} if phase == "end" else {}
+                store.append({"type": "progress", "message": phase, "task_id": "example",
+                              "attempt_id": "example-attempt-1",
+                              "launch": {"id": "worker", "role": "worker", "phase": phase, **outcome}})
+            journals[store.journal] = store.journal.read_bytes()
+            heartbeat = store.root / "heartbeats" / "example-attempt-1.json"
+            heartbeat.parent.mkdir(exist_ok=True)
+            heartbeat.write_text(json.dumps({"task_id": "example", "exit_code": 0, "completion": "reported"}))
+        self.assertIn("pending writer", self.cli(*self.archive(), "--apply"))
+        flow = self.flow("verified")
+        state = json.loads(flow.read_text())
+        job = state["jobs"].pop("other-name")
+        state["jobs"]["example"] = job
+        job["reviewed_revision"] = "0" * 40
+        flow.write_text(json.dumps(state))
+        self.assertIn("pending writer", self.cli(*self.archive(), "--apply"))
+        job["reviewed_revision"] = self.tip
+        flow.write_text(json.dumps(state))
+        journals[flow] = flow.read_bytes()
+        flags = self.archive()
+        self.assertIn("active registered", self.cli("--apply"))
+        self.assertIn("1 eligible", self.cli(*flags))
+        self.assertFalse((self.registry.root / "retired-worktrees").exists())
+        self.assertIn("1 removed", self.cli(*flags, "--apply"))
+        self.assertFalse(self.work.exists())
+        self.assertIn("0 removed", self.cli(*flags, "--apply"))
+        self.assertEqual(self.git(self.repo, "rev-parse", "task/example"), self.tip)
+        for journal, original in journals.items():
+            self.assertEqual(journal.read_bytes(), original)
+        receipt, = (self.registry.root / "retired-worktrees").glob("*/retirement.json")
+        self.assertEqual(len(json.loads(receipt.read_text())["assignments"]), 2)
+
+    def test_history_does_not_override_open_claim_or_stale_pin(self):
+        self.git(self.repo, "merge", "--no-ff", "-m", "Land example", self.tip)
+        self.init_run()
+        self.assertIn("no closed worker", self.cli(*self.archive(), "--apply"))
+        flags = self.archive()
+        self.commit(self.work, "new", "more work")
+        self.assertIn("pin changed", self.cli(*flags, "--apply"))
+        self.assertTrue(self.work.exists())
+
+    def test_only_explicitly_pinned_empty_directories_are_allowed(self):
+        self.deliver()
+        empty = self.work / "former-assets"
+        empty.mkdir()
+        flags = self.archive()
+        self.assertIn("unexpected filesystem", self.cli(*flags, "--apply"))
+        path = Path(flags[1])
+        row, = json.loads(path.read_text())
+        path.write_text(json.dumps([row | {"empty_dirs": ["../outside"]}]))
+        self.cli(*flags, "--apply", code=2)
+        path.write_text(json.dumps([row | {"empty_dirs": [empty.name]}]))
+        self.assertIn("1 eligible", self.cli(*flags))
+        (empty / "note").write_text("preserve")
+        self.assertIn("1 skipped", self.cli(*flags, "--apply"))
+        (empty / "note").unlink()
+        self.assertIn("1 removed", self.cli(*flags, "--apply"))
+        receipt, = (self.registry.root / "retired-worktrees").glob("*/retirement.json")
+        self.assertEqual(json.loads(receipt.read_text())["empty_dirs"], [empty.name])
+
+    def test_archive_preserves_failed_launch_and_newer_claim(self):
+        self.git(self.repo, "merge", "--no-ff", "-m", "Land example", self.tip)
+        store, _ = self.init_run()
+        flags = self.archive()
+        event = {"type": "progress", "message": "worker", "task_id": "example",
+                 "attempt_id": "example-attempt-1"}
+        launch = {"id": "test", "role": "worker", "phase": "start"}
+        store.append(event | {"launch": launch})
+        store.append(event | {"launch": launch | {"phase": "end", "outcome": "exited",
+                                                  "exit_code": 1, "seconds": 1}})
+        self.assertIn("journal newer", self.cli(*flags, "--apply"))
+        self.assertIn("unsuccessful final worker", self.cli(*self.archive(), "--apply"))
+        self.assertTrue(self.work.exists())
+
+    def test_archive_respects_holds_processes_and_queue(self):
+        self.deliver()
+        flags = self.archive()
+        flow = self.flow("blocked")
+        self.assertIn("active or unresolved flow", self.cli(*flags, "--apply"))
+        flow.unlink()
+        with subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], cwd=self.work) as child:
+            try:
+                self.assertIn("live process", self.cli(*flags, "--apply"))
+            finally:
+                child.terminate()
+        home = self.home / ".local/state/roadside-queue-b"
+        job = home / "pending/job.json"
+        job.parent.mkdir(parents=True)
+        (home / "submit.lock").touch()
+        job.write_text(json.dumps({"checkout": str(self.work), "state": "queued"}))
+        self.assertIn("active queue", self.cli(*flags, "--apply"))
+        job.write_text(json.dumps({"state": "passed"}))
+        with ExitStack() as stack:
+            retire.lock(stack, home / "submit.lock")
+            self.assertIn("busy lock", self.cli(*flags, "--apply"))
+        self.assertTrue(self.work.exists())
+
+    def test_private_settings_backed_up_before_automatic_removal(self):
+        self.deliver()
+        (self.repo / ".git/info/exclude").write_text(".codex/config.toml\n")
+        config = self.work / ".codex/config.toml"
+        config.parent.mkdir()
+        config.write_bytes(b"fixture")
+        self.assertIn("1 local configuration", self.cli())
+        parent = self.registry.root / "retired-worktrees"
+        self.assertFalse(parent.exists())
+        self.assertIn("1 removed", self.cli("--apply"))
+        receipt, = parent.glob("*/retirement.json")
+        self.assertEqual(json.loads(receipt.read_text())["status"], "removed")
+        saved = receipt.parent / "settings/.codex/config.toml"
+        self.assertEqual(saved.read_bytes(), b"fixture")
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+
+    def test_unmerged_equivalent_content_cannot_authorize_retirement(self):
+        self.commit(self.repo, "other", "unrelated")
+        self.commit(self.repo, "candidate.txt", "delivered")
+        for flags in (("--compare-unmerged",), self.archive()):
+            self.assertIn("unmerged:", self.cli(*flags, "--apply"))
+            self.assertTrue(self.work.exists())
+
     def integration(self):
         target = self.root / "integration"
         self.git(self.repo, "worktree", "add", "-b", "integration", str(target))
@@ -138,6 +272,159 @@ class RetirementTests(unittest.TestCase):
         path.write_text(json.dumps(config))
         path.chmod(0o600)
         return path, store, state_path
+
+    def completed_assignment_fixture(self, *, landed=True, leased=False):
+        self.run = self.root / "docs" / "2026-01-01-example-factory" / "run"
+        _, store, state_path = self.handoff_fixture(landed=landed, leased=leased)
+        state = json.loads(state_path.read_text())
+        target = Path(state["integration"])
+        verified = self.git(target, "rev-parse", "HEAD")
+        candidate_id, build_id = "b" * 32, "c" * 32
+        submission = {"id": build_id, "revision": verified, "state": "queued"}
+        record = state["jobs"]["example"]
+        record.update(revision=verified, merge_revision=verified, candidate_check_id=candidate_id, phase_index=1,
+                      integration_checks=[{"phase": "build", "submission": submission,
+                                           "result": submission | {"state": "passed"}}])
+        record["spec"].update(destination=str(target), target="integration", checks=["review"])
+        state_path.write_text(json.dumps(state))
+        brief, report = self.root / "review-brief.md", self.root / "review-report.md"
+        brief.write_text(f"Review the committed worker result for example at exact revision {self.tip}.\n")
+        report.write_text("VERDICT: PASS\n")
+        task_link = {"run_dir": str(self.run), "task_id": "example", "attempt_id": "example-attempt-1"}
+        for role in ("worker", "reviewer"):
+            launch = {"id": role, "role": role, "phase": "start"}
+            if role == "reviewer":
+                launch.update(sandbox="read-only", brief=str(brief), report=str(report))
+            event = {"type": "progress", "task_id": "example", "attempt_id": "example-attempt-1"}
+            store.append(event | {"message": "started", "launch": launch})
+            store.append(event | {"message": "finished", "launch": launch | {
+                "phase": "end", "exit_code": 0, "outcome": "exited", "seconds": 1,
+            }})
+        receipts = {}
+        for ident, kind, checkout, revision in ((candidate_id, "check", self.work, self.tip),
+                                                (build_id, "build", target, verified)):
+            directory = self.root / "queue" / ident
+            receipts[ident] = {"id": ident, "revision": revision, "checkout": str(checkout), "kind": kind,
+                               "state": "passed", "exit_code": 0, "driver": "commands",
+                               "job": str(directory), "log": str(directory / "run.log"), "task_link": task_link}
+        return store, state_path, verified, receipts
+
+    def assignment_queue(self, receipts):
+        def read_status(manifest, checkout, operation, ident):
+            self.assertEqual(operation, "status")
+            self.assertEqual(str(checkout), receipts[ident]["checkout"])
+            return receipts[ident]
+        return patch("df_flow_reconcile.df_stage._queue", side_effect=read_status)
+
+    def test_verified_assignment_is_closed_and_retired_without_delivery_approval(self):
+        store, state_path, verified, receipts = self.completed_assignment_fixture()
+        original = store.journal.read_bytes(), state_path.read_bytes()
+        main = self.git(self.repo, "rev-parse", "main")
+        with self.assignment_queue(receipts):
+            preview = retire.sweep(self.repo, registry=self.registry)
+            self.assertEqual(preview[0].action, "skipped", preview)
+            self.assertEqual((store.journal.read_bytes(), state_path.read_bytes()), original)
+            self.assertTrue(self.work.exists())
+            applied = retire.sweep(self.repo, apply=True, registry=self.registry)
+        self.assertEqual(applied[0].action, "removed", applied)
+        task = store.snapshot()["tasks"]["example"]
+        self.assertEqual(task["status"], "completed")
+        self.assertFalse(task["writer_pending"])
+        self.assertEqual(task["assignment_completion"]["attempt_id"], "example-attempt-1")
+        self.assertEqual(task["assignment_completion"]["proof"]["verified_head"], verified)
+        self.assertNotIn("approval", task["attempts"][-1])
+        self.assertNotIn("receipt", task)
+        self.assertEqual(state_path.read_bytes(), original[1])
+        self.assertEqual(self.git(self.repo, "rev-parse", "main", "integration", "task/example"),
+                         "\n".join((main, verified, self.tip)))
+        self.assertFalse(self.work.exists())
+        self.assertEqual(retire.sweep(self.repo, apply=True, registry=self.registry), [])
+
+    def test_flow_can_name_primary_while_journal_names_linked_integration(self):
+        store, state_path, _, receipts = self.completed_assignment_fixture()
+        state = json.loads(state_path.read_text())
+        spec = state["jobs"]["example"]["spec"]
+        other = self.root / "other"
+        self.git(self.root, "init", "-q", str(other))
+        spec["destination"] = str(other)
+        state_path.write_text(json.dumps(state))
+        with self.assignment_queue(receipts) as queue:
+            retained = retire.sweep(self.repo, apply=True, registry=self.registry)
+            queue.assert_not_called()
+            self.assertEqual(retained[0].action, "skipped")
+            self.assertEqual(store.snapshot()["tasks"]["example"]["status"], "running")
+            spec["destination"] = str(self.repo)
+            state_path.write_text(json.dumps(state))
+            applied = retire.sweep(self.repo, apply=True, registry=self.registry)
+        self.assertEqual(applied[0].action, "removed", applied)
+        self.assertEqual(store.snapshot()["tasks"]["example"]["status"], "completed")
+
+    def test_retirement_preserves_paths_named_by_assignment_proof(self):
+        store, _, _, receipts = self.completed_assignment_fixture()
+        check_dir = self.work / "evidence" / ("b" * 32)
+        receipts[check_dir.name].update(job=str(check_dir), log=str(check_dir / "run.log"))
+        with self.assignment_queue(receipts):
+            result = retire.sweep(self.repo, apply=True, registry=self.registry)
+        self.assertEqual(store.snapshot()["tasks"]["example"]["status"], "completed")
+        self.assertEqual(result[0].action, "skipped")
+        self.assertIn("recorded log, report or reference", result[0].reason)
+        self.assertTrue(self.work.exists())
+
+    def test_assignment_is_retained_until_verified_head_lands_on_main(self):
+        store, _, _, receipts = self.completed_assignment_fixture(landed=False)
+        before = store.journal.read_bytes()
+        with self.assignment_queue(receipts) as queue:
+            result = retire.sweep(self.repo, apply=True, registry=self.registry)
+        queue.assert_not_called()
+        self.assertEqual(result[0].action, "skipped", result)
+        self.assertEqual(store.journal.read_bytes(), before)
+        self.assertTrue(self.work.exists())
+
+    def test_assignment_reconciliation_requires_original_receipts_and_no_lease(self):
+        store, state_path, _, receipts = self.completed_assignment_fixture(leased=True)
+        before = store.journal.read_bytes()
+        with self.assignment_queue(receipts) as queue:
+            leased = retire.sweep(self.repo, apply=True, registry=self.registry)
+        queue.assert_not_called()
+        self.assertEqual(leased[0].action, "skipped", leased)
+        state = json.loads(state_path.read_text())
+        del state["leases"]
+        state_path.write_text(json.dumps(state))
+        receipts["c" * 32]["state"] = "failed"
+        with self.assignment_queue(receipts) as queue:
+            unverified = retire.sweep(self.repo, apply=True, registry=self.registry)
+        self.assertEqual(queue.call_count, 2)
+        self.assertEqual(unverified[0].action, "skipped", unverified)
+        self.assertEqual(store.journal.read_bytes(), before)
+        self.assertTrue(self.work.exists())
+
+    def test_new_registry_assignment_during_proof_prevents_completion(self):
+        store, _, _, receipts = self.completed_assignment_fixture()
+        before = store.journal.read_bytes()
+        verify = retire.verified_evidence
+
+        def add_colliding_assignment(*args):
+            result = verify(*args)
+            self.init_run(run=self.root / "docs" / "other-factory" / "run")
+            return result
+
+        with (self.assignment_queue(receipts),
+              patch.object(retire, "verified_evidence", side_effect=add_colliding_assignment)):
+            result = retire.sweep(self.repo, apply=True, registry=self.registry)
+        self.assertEqual(result[0].action, "skipped", result)
+        self.assertEqual(store.journal.read_bytes(), before)
+        self.assertTrue(self.work.exists())
+
+    def test_recreated_worktree_is_preserved_even_if_flows_passed(self):
+        store, _, _, receipts = self.completed_assignment_fixture()
+        before = store.journal.read_bytes()
+        self.git(self.repo, "worktree", "remove", str(self.work))
+        self.git(self.repo, "worktree", "add", str(self.work), "task/example")
+        with self.assignment_queue(receipts):
+            result = retire.sweep(self.repo, apply=True, registry=self.registry)
+        self.assertEqual(result[0].action, "skipped", result)
+        self.assertEqual(store.journal.read_bytes(), before)
+        self.assertTrue(self.work.exists())
 
     def test_handoff_preview_never_records_or_moves_the_cursor(self):
         config, store, flow = self.handoff_fixture()
@@ -374,6 +661,19 @@ class RetirementTests(unittest.TestCase):
         path.write_text(json.dumps(flow))
         self.assertIn("1 removed", self.cli("--apply"))
 
+    def test_journal_lock_budget_temporarily_raises_only_the_soft_limit(self):
+        self.deliver()
+        evidence = retire.Evidence(self.registry)
+        evidence.snapshot = list(evidence.load_runs())
+        with patch("resource.getrlimit", return_value=(8, 512)), patch("resource.setrlimit") as limits:
+            with ExitStack() as stack:
+                evidence.lock_journals(stack)
+                limits.assert_called_once()
+                soft, hard = limits.call_args.args[1]
+                self.assertGreater(soft, 8)
+                self.assertEqual(hard, 512)
+            self.assertEqual(limits.call_args.args[1], (8, 512))
+
     def test_changed_journal_prevents_removal(self):
         self.deliver()
         evidence = retire.Evidence(self.registry)
@@ -390,8 +690,7 @@ class RetirementTests(unittest.TestCase):
 
     def test_another_runs_launch_log_protects_tracked_file(self):
         self.deliver()
-        other, _ = self.init_run(run=self.run.parent / "another" / "run", source=self.repo,
-                                 task_branch="task/another")
+        other = self.foreign_run("another")
         other.append({"task_id": "example", "attempt_id": "example-attempt-1",
                       "type": "progress", "message": "started",
                       "launch": {"id": "worker", "role": "worker", "phase": "start",
@@ -497,8 +796,9 @@ class RetirementTests(unittest.TestCase):
         empty.mkdir()
         (empty / "events.lock").touch()
         records = self.registry.records()
+        legacy = {key: value for key, value in records[0].items() if key != "task_scope"}
         for path in (empty, self.run.parent):
-            records.append(dict(records[0], id=retire.run_identity(path), path=str(path)))
+            records.append(dict(legacy, id=retire.run_identity(path), path=str(path)))
         self.registry.path.write_text(json.dumps(records))
         self.assertIn("1 eligible", self.cli())
         (empty / "report").touch()
@@ -509,6 +809,84 @@ class RetirementTests(unittest.TestCase):
         self.assertTrue(self.work.exists())
         (self.run.parent / "events.lock").touch()
         self.assertIn("1 removed", self.cli("--apply"))
+
+    def foreign_run(self, name, *, workspace=None):
+        repo = self.root / "foreign"
+        if not repo.exists():
+            repo.mkdir()
+            self.git(repo, "init", "-b", "main")
+        store, _ = self.init_run(run=self.root / name / self.run.parent.name / "run", target=repo,
+                                 source=repo / name, workspace=workspace)
+        return store
+
+    def test_missing_and_damaged_foreign_catalog_records_do_not_block_removal(self):
+        self.deliver()
+        missing = self.foreign_run("missing")
+        missing.journal.unlink()
+        (missing.root / "events.lock").unlink()
+        missing.root.rmdir()
+        corrupt = self.foreign_run("corrupt")
+        corrupt.journal.write_text("{")
+        healthy = self.foreign_run("healthy")
+        warnings = StringIO()
+        with redirect_stderr(warnings):
+            result, = retire.sweep(self.repo, apply=True, registry=self.registry)
+        self.assertEqual(result.action, "removed", result.reason)
+        self.assertEqual(warnings.getvalue().count(str(missing.journal)), 1)
+        self.assertEqual(warnings.getvalue().count(str(corrupt.journal)), 1)
+        self.assertEqual(corrupt.journal.read_text(), "{")
+        self.assertEqual(healthy.snapshot()["tasks"]["example"]["status"], "running")
+
+    def test_missing_legacy_catalog_record_is_reported_once_and_blocks_removal(self):
+        self.deliver()
+        store = self.foreign_run("legacy")
+        self.git(self.repo, "worktree", "add", "-b", "task/another", str(self.root / "another"))
+        records = self.registry.records()
+        del records[-1]["task_scope"]
+        del records[-1]["project_group"]
+        self.registry.write(records)
+        store.journal.unlink()
+        (store.root / "events.lock").unlink()
+        store.root.rmdir()
+        results = retire.sweep(self.repo, apply=True, registry=self.registry)
+        self.assertCountEqual([item.action for item in results], ["error", "skipped"])
+        self.assertEqual(sum(str(store.journal) in item.reason for item in results), 1)
+        self.assertTrue(self.work.exists())
+
+    def test_missing_related_journal_keeps_worktree_even_if_lock_exists(self):
+        self.deliver()
+        related, _ = self.init_run(run=self.root / "related" / "run", source=self.repo)
+        related.journal.unlink()
+        result, = retire.sweep(self.repo, apply=True, registry=self.registry)
+        self.assertEqual(result.action, "error")
+        self.assertIn(str(related.journal), result.reason)
+        self.assertTrue(self.work.exists())
+
+    def test_foreign_catalog_scope_can_still_protect_declared_paths(self):
+        self.deliver()
+        store = self.foreign_run("overlap", workspace=self.work)
+        store.journal.unlink()
+        result, = retire.sweep(self.repo, apply=True, registry=self.registry)
+        self.assertEqual(result.action, "error")
+        self.assertIn(str(store.journal), result.reason)
+        self.assertTrue(self.work.exists())
+
+    def test_unavailable_foreign_journal_restored_after_snapshot_keeps_worktree(self):
+        self.deliver()
+        store = self.foreign_run("restored")
+        contents = store.journal.read_text()
+        store.journal.unlink()
+        original = retire.Evidence.lock_journals
+
+        def restore(evidence, stack):
+            store.journal.write_text(contents)
+            original(evidence, stack)
+
+        with patch.object(retire.Evidence, "lock_journals", restore), redirect_stderr(StringIO()):
+            result, = retire.sweep(self.repo, apply=True, registry=self.registry)
+        self.assertEqual(result.action, "skipped", result.reason)
+        self.assertIn("journal changed", result.reason)
+        self.assertTrue(self.work.exists())
 
     def test_new_assignment_between_preview_and_apply_is_protected(self):
         self.deliver()

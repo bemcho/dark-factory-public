@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Retire delivered Dark Factory task worktrees from one Git repository."""
+"""Reconcile merged assignments and retire eligible Dark Factory task worktrees."""
 from pathlib import Path
 import sys
 

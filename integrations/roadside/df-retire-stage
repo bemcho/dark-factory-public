@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Archive a blocked single-job stage already merged into local main."""
+import argparse
+from contextlib import nullcontext
+import json
+from pathlib import Path
+import re
+import sys
+
+import df_flow as flow
+from df_stage import staging_lock
+from df_drain import group_receipts
+from dark_factory.promotion import _git, _require_quiet
+from dark_factory.state import require
+
+
+def evidence(state, name, head, mapping):
+    batch = state.get("stage_batch", {})
+    job = state["jobs"][name]
+    require(state.get("stage_owner") == name and batch.get("members") == [name]
+            and batch.get("merged") == 1 and job["phase"] == "blocked"
+            and batch.get("head") == job.get("merge_revision") == job["revision"] == head
+            and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head), "stage identity changed")
+    require(name not in state.get("leases", {}) and not job.get("uncertain_dispatch")
+            and "in_flight" not in job and not job.get("stage_repair"), "stage has pending work")
+    checks = batch["checks"]
+    require(checks and checks[-1]["submission"]["id"] == job["job_id"], "missing final submission")
+    for check in checks:
+        sub = check["submission"]
+        ident = sub["id"]
+        require(re.fullmatch("[a-f0-9]{32}", ident) and sub["revision"] == head, "bad submission")
+        receipt = flow.read_json(Path(check["queue_home"]) / ident / "job.json")
+        old = receipt["revision"]
+        require(receipt["id"] == ident and receipt["kind"] == check["phase"]
+                and receipt["checkout_branch"] == state["target"]
+                and (old == head or mapping.get(old) == head)
+                and receipt["state"] in {"passed", "failed", "cancelled", "interrupted"},
+                "pending or mismatched queue receipt")
+    repo = Path(state["integration"])
+    require(flow.integration_branch(state) == state["target"], "wrong integration checkout")
+    homes = flow.lane_homes(flow.current_home()).values()
+    require(not list(group_receipts(homes, state["group"], checkouts={str(repo)})), "queue still active")
+    _require_quiet(repo)
+    require(_git(repo, "rev-parse", "HEAD") == head and
+            _git(repo, "show", "-s", "--format=%P", head).split() ==
+            [batch["base"], job["reviewed_revision"]], "integration merge changed")
+    main = _git(repo, "rev-parse", "--verify", "refs/heads/main")
+    require(_git(repo, "merge-base", head, main) == head, "stage is not on local main")
+    return main
+
+
+def retire(path, name, head, mapping, apply):
+    registry = flow.RunRegistry()
+    raw = path.read_bytes()
+    manifest = flow.read_manifest(path)
+    group = manifest["group"]
+    root = registry.root / "flows"
+    target = root / group / "state.json"
+    controller = flow.controller_lock(registry, group) if apply else nullcontext()
+    with controller, flow.flow_state_lock(root), staging_lock(Path(manifest["integration"]), blocking=False):
+        state = flow.load_state(target, group)
+        flow.validate_reload(manifest, state["target"], state)
+        require(not any(name in j.get("depends_on", []) or j.get("repair_for") == name
+                        for j in manifest["jobs"]), "stage has dependents")
+        main = evidence(state, name, head, mapping)
+        if apply:
+            require(path.read_bytes() == raw and state == flow.load_state(target, group)
+                    and main == evidence(state, name, head, mapping), "inputs changed")
+            job = state["jobs"][name]
+            job["retired_stage"] = dict(main=main, batch=state.pop("stage_batch"),
+                                        phases=state.pop("stage_phases", []))
+            del state["stage_owner"]
+            flow.save_state(target, state)
+        return dict(group=group, job=name, main=main, applied=apply)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--job", required=True)
+    parser.add_argument("--head", required=True)
+    parser.add_argument("--commit-map", type=Path)
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    try:
+        mapping = {}
+        if args.commit_map:
+            for line in args.commit_map.read_text().splitlines():
+                old, new = line.split()
+                require(old not in mapping, "duplicate source revision")
+                mapping[old] = new
+        print(json.dumps(retire(args.manifest, args.job, args.head, mapping, args.apply)))
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:
+        sys.exit(f"df-retire-stage: {error}")

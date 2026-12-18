@@ -13,14 +13,16 @@ import sys
 
 sys.dont_write_bytecode = True
 import df_common as df  # noqa: E402
-
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[1]))
+import df_write_scope  # noqa: E402  Selects the checkout that `dark_factory` comes from.
+from df_resources import ScopeDeclaration, write_scope  # noqa: E402
 from dark_factory.binary_lanes import AGENT_BRANCH  # noqa: E402
 from dark_factory.promotion import _git, _git_layout, _require_quiet  # noqa: E402
+from dark_factory.registry import RunRegistry  # noqa: E402
 from dark_factory.state import GIT_COMMIT_ID, RunStore, validate_project, worker_metadata  # noqa: E402
 from dark_factory.watch import read_heartbeat  # noqa: E402
 from dark_factory.work_queue import durable_json  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
 
 # These are the worker runtimes and defaults accepted by df-launch.
 DEFAULTS = {"codex": ("gpt-6.2-sol", "high"), "claude": ("sonnet", "high"),
@@ -38,6 +40,8 @@ def parse_args():
     parser.add_argument("--outcome", required=True)
     parser.add_argument("--check", action="append", metavar="PHASE",
                         help="required check ID (repeatable, default: review)")
+    parser.add_argument("--write-scope", action="append", metavar="PATH",
+                        help="repository-relative file or directory this run writes (repeatable)")
     parser.add_argument("--runtime", choices=DEFAULTS, default="codex")
     parser.add_argument("--openai-capacity-fallback", action="store_true",
                         help="on a confirmed Codex capacity failure, make one capped Sonnet 5.5 API attempt")
@@ -52,6 +56,7 @@ def parse_args():
                         help="additional directory to pass to df-launch (repeatable)")
     parser.add_argument("--allow-temp", action="store_true",
                         help="register a temporary run in an isolated fixture catalog")
+    parser.add_argument("--flow-job", help=argparse.SUPPRESS)  # Differs from NAME for a manifest `run_name`.
     parser.add_argument("--handoff-result", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--expected-head", help=argparse.SUPPRESS)
     parser.add_argument("--expected-branch", help=argparse.SUPPRESS)
@@ -192,7 +197,7 @@ def reject_before_reservation(path, name, reason, *, code=None):
     sys.exit(f"df-task: {reason}")
 
 
-def launch_task(folder, project, claim, command, *, allow_temp, detach, handoff_result=None, expected_head=None):
+def launch_task(folder, project, claim, writer, command, *, allow_temp, detach, handoff_result=None, expected_head=None):
     name = claim["task_id"]
     # Serialize publication with df_stage.staging_lock, including standalone
     # claims in other groups. Never hold the checkout lock during worker execution.
@@ -210,7 +215,6 @@ def launch_task(folder, project, claim, command, *, allow_temp, detach, handoff_
                                       code="source-checkout-busy")
         if expected_head is not None:
             from df_flow import active_checkout_run
-            from dark_factory.registry import RunRegistry
 
             try:
                 _require_quiet(source)
@@ -234,7 +238,7 @@ def launch_task(folder, project, claim, command, *, allow_temp, detach, handoff_
                 handle.write("\n")
             factory(folder, "init", str(manifest))
             factory(folder, "register", *(["--allow-temp"] if allow_temp else []))
-            df.record(folder, "claim", claim, pass_fds=(fd,))
+            df_write_scope.record_admitted(RunRegistry(), writer, "claim", claim)
         except (OSError, ValueError, SystemExit) as error:
             sys.exit(f"df-task: setup stopped before launch; run retained at {folder}: {error}")
     finally:
@@ -300,6 +304,9 @@ def main():
                  "worker": f"{a.runtime}-{a.name}",
                  "runtime": a.runtime, "model": model, "reasoning_effort": effort}
         worker_metadata(claim)
+        if a.write_scope:
+            write_scope({"write_scope": a.write_scope})
+            claim["write_scope"] = a.write_scope
         if model.startswith("-") or effort.startswith("-"):
             raise ValueError("--model and --effort must not start with a hyphen")
         if a.openai_capacity_fallback and a.runtime != "codex":
@@ -310,6 +317,13 @@ def main():
         if any(check != check.strip() or not check.isprintable() for check in checks):
             raise ValueError("--check must be printable text without surrounding whitespace")
         delivery, common = git_delivery(source, destination, a.target)
+        if re.search(r"\b[0-9a-f]{32}\b", a.outcome):
+            head = _git(source, "rev-parse", "HEAD")
+            base = delivery["expected_base"]
+            if head != base:
+                print(f"df-task: warning: task HEAD {head} differs from merge base {base}. "
+                      "clearance-start requires approval.revision to match the merge base. "
+                      "An approval pinned to this HEAD cannot confirm the start.", file=sys.stderr)
         if a.expected_head is not None or a.expected_branch is not None:
             if (not GIT_COMMIT_ID.fullmatch(a.expected_head or "")
                     or a.expected_branch != delivery["branch"]):
@@ -338,6 +352,10 @@ def main():
         if lane := AGENT_BRANCH.fullmatch(delivery["target_branch"]):
             project["tasks"][0]["agent_id"] = int(lane[1][6:])
         validate_project(project)
+        writer = df_write_scope.StandaloneWriter(
+            task=a.name, group=a.group, flow_job=a.flow_job or a.name, declaration=ScopeDeclaration(
+                folder=folder, checkout=source, branch=delivery["branch"], target=a.target, paths=a.write_scope))
+        df_write_scope.require_admission(RunRegistry(), writer)
         git_local_env = _git(source, "rev-parse", "--local-env-vars").splitlines()
     except (OSError, ValueError, RuntimeError) as error:
         reject_before_reservation(None if a.dry_run else a.handoff_result, a.name, error)
@@ -363,7 +381,7 @@ def main():
         command.append("--foreground")
     for directory in a.add_dir:
         command.extend(("--add-dir", directory))
-    return launch_task(folder, project, claim, command, allow_temp=a.allow_temp, detach=a.detach,
+    return launch_task(folder, project, claim, writer, command, allow_temp=a.allow_temp, detach=a.detach,
                        handoff_result=a.handoff_result, expected_head=a.expected_head)
 
 

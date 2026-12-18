@@ -54,6 +54,80 @@ jobs. Let active owners finish or reconcile their work through the normal
 supervised flow before retrying dispatch. Numeric admission requires the
 `dark_factory.budgets` module from the same Dark Factory installation.
 
+## Standalone write scopes
+
+A flow job with a `write_scope` waits for every open standalone writer of its
+repository. Declare the files of such a run so that jobs on other files can start:
+
+```sh
+df-task NAME ... --write-scope src/render --write-scope Cargo.toml   # at the start
+df-note NAME "why" --write-scope src/render                          # later: preview
+df-note NAME "why" --write-scope src/render --apply                  # later: record
+```
+
+Paths follow the rules of `write_scope`. `df-note` needs `--attempt N` when the
+open attempt is not the first. The newest declaration of the open attempt replaces
+earlier ones, so repeat every path to widen a scope. A new attempt starts undeclared.
+
+**At every admission check** DF proves the declaration again. The checkout must be
+the claimed one, on its claimed branch, readable, in this repository and without an
+unfinished Git operation. There must be one merge base with the claimed target
+branch, and every file that differs from it must lie inside the declared paths:
+committed, staged, unstaged, or untracked and not ignored. Otherwise the run counts
+as undeclared, and the wait ends with `(declaration not proven: REASON)`, which
+names the first file outside. An overlap names the file and the run.
+
+**Declaring is checked first.** `df-task` and `df-note --apply` hold the catalog and
+flow state locks from the check until the record. They refuse and name the owner if:
+
+- the scope overlaps an active flow lease or another run's declared scope
+- an active flow lease in the repository has no scope
+- the run already changed a file outside the scope.
+
+Each refusal names the run or job and what helps. If only an unscoped flow lease is in
+the way, a `df-task` start without `--write-scope` still works. A refused `df-note`
+leaves the run as it was. Other runs without a declaration do not
+prevent a declaration. They still hold back flow jobs.
+
+A `df-task` start **without** `--write-scope` is refused while a flow lease or another
+run in the same repository has a declared scope, because it could write those files.
+In the same way, a flow job without a `write_scope` waits for a proven declared run, as
+it does for a scoped lease.
+
+**A flow's own worker launch is covered by its lease**, so the journals of runs in other
+checkouts do not matter to it. The lease covers one worker: the launch is refused while
+a run registered for the same checkout still has an open writer there, or has a damaged
+journal.
+
+**A declaration needs the run catalog**, because other starts look for it there. A run
+outside the catalog cannot declare, and the refusal prints the `register` command.
+
+**Damaged journals.** Starts, declarations and flow jobs without a `write_scope` skip
+every run that the catalog registered for another repository. They stop at the damaged
+journal of a run registered for this repository, or registered without its repository or
+with one that has moved. A flow job **with** a `write_scope` waits for a damaged journal
+in any repository, because an undeclared worker can write in any checkout.
+
+**Removed checkouts.** While a run whose checkout was removed still has an open writer:
+
+- A start or declaration is still compared with the files that run declared. If its
+  registration does not tell its repository, every start and declaration is refused.
+  A run that declared nothing stops neither.
+- A flow job with a `write_scope` waits for the run, declared or not, in any repository.
+- A flow job without a `write_scope` does not wait for it.
+
+A start or declaration refused for a damaged journal or an unknown repository prints the
+`python3 -m dark_factory unregister` command for that run. Use it only if the run has
+ended. `unregister` takes the folder that holds the run's `events.json`. A flow job's wait
+names that folder for a damaged journal, and the task and checkout for a removed checkout.
+
+**Time under the locks.** A start or declaration proves its own files before it takes
+the locks. Flow admission proves each declared run of the repository while it holds both
+locks, which takes about 25 ms per run (0.5 s for 20 declared runs on 2026-12-17).
+
+Not checked: claims recorded with `df-stream` or `dark_factory record`, and a `rebase`
+that reopens the writer of a submitted candidate. Coordinate those by hand.
+
 ## Reviewed backlog
 
 When a blocked integration owner holds the checkout, a full line can

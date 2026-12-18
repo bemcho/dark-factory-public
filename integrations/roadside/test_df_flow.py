@@ -170,6 +170,121 @@ class FlowTests(unittest.TestCase):
                                                      integration=str(self.integration), jobs=jobs) | overrides))
         return flow.read_manifest(self.manifest_path)
 
+    def planned(self, phase):
+        policy = dict(plan="Milestone 2", strategy="Reuse the existing helper", brief_sha256="b" * 64)
+        manifest = self.manifest(self.job("alpha", write_scope=["file"], plan_recovery=policy))
+        job, = manifest["jobs"]
+        entry = flow.new_job() | dict(phase=phase, attempt=3, revision="a" * 40, job_id="b" * 32,
+                                     spec=flow.identity(job), run_name="alpha-retry-3",
+                                     plan_origin=dict(branch="task/alpha", revision="c" * 40))
+        self.state.update(jobs={"alpha": entry}, leases={"alpha": flow.worker_lease(job, None)},
+                          target="integration")
+        return manifest, job
+
+    def test_plan_repair_after_limit_is_durable_and_single_use(self):
+        manifest, job = self.planned("reviewing")
+        self.actions.advance = lambda *_: dict(phase="blocked", feedback="use helper",
+                                                reason="review requested repair; retry limit reached")
+        self.scheduler.advance(manifest, job)
+        entry = flow.read_json(self.path)["jobs"]["alpha"]
+        self.assertTrue(flow.df_plan.pending(entry))
+        self.assertEqual(entry["plan_repair"]["feedback"], "use helper")
+        self.assertIn("alpha", self.state["leases"])
+        self.state["jobs"]["alpha"] = entry | dict(phase="reviewing", attempt=4)
+        self.scheduler.advance(manifest, job)
+        self.assertEqual(self.phases()["alpha"], "blocked")
+        self.assertFalse(self.state["leases"])
+        with self.assertRaises(ValueError):
+            flow.validate_record(flow.new_job() | dict(attempt=4))
+
+    def test_plan_check_recovery_preserves_receipt_and_respects_holds(self):
+        for hold in (False, True):
+            manifest, job = self.planned("checking")
+            job["blocked"] = hold
+            self.stage.advance = lambda *_: dict(phase="repair", reason="pwq failed: lint")
+            self.scheduler.advance(manifest, job)
+            entry = self.state["jobs"]["alpha"]
+            if hold:
+                self.assertNotIn("plan_repair", entry)
+            else:
+                self.assertEqual(entry["plan_repair"]["receipt"], "b" * 32)
+                self.assertEqual(entry["plan_repair"]["failure"], "pwq failed: lint")
+
+    def test_plan_conflict_only_releases_unchanged_single_stage_for_exact_files(self):
+        for paths in (["file"], ["file", "other"], []):
+            manifest, job = self.planned("stage")
+            self.state["stage_owner"] = "alpha"
+
+            def conflict(*_):
+                raise flow.df_stage.MergeConflict("conflict", head="b" * 40, paths=paths)
+
+            self.stage.advance = conflict
+            self.scheduler.advance(manifest, job)
+            if paths == ["file"]:
+                self.assertNotIn("stage_owner", self.state)
+                self.assertEqual(self.state["jobs"]["alpha"]["plan_repair"]["integration"], "b" * 40)
+            else:
+                self.assertEqual(self.phases()["alpha"], "blocked")
+                self.assertEqual(self.state["stage_owner"], "alpha")
+
+    def test_plan_requires_frozen_scope_and_explicit_strategy(self):
+        for policy in ({}, dict(plan="p", strategy="s", brief_sha256="x")):
+            with self.assertRaisesRegex(ValueError, "plan_recovery"):
+                self.manifest(self.job("alpha", plan_recovery=policy))
+        with self.assertRaisesRegex(ValueError, "write_scope"):
+            self.manifest(self.job("alpha", plan_recovery=dict(plan="p", strategy="s", brief_sha256="a"*64)))
+
+    def test_closing_failed_launch_at_spent_limit_releases_only_the_old_lease(self):
+        old = self.job("alpha", blocked=True)
+        new = self.job("beta", blocked=True)
+        links = {"alpha": "beta"}
+        manifest = self.manifest(old, new, superseded_by=links)
+        prior = flow.new_job() | dict(phase="repair", reason="worker launch failed",
+                                      attempt=2, run_name="alpha-retry-2", spec=flow.identity(old))
+        self.state.update(jobs={"alpha": prior}, leases={"alpha": {"paths": ["queue.md"]}})
+        self.tick(manifest)
+        self.assertIn("alpha", self.state["leases"])
+        self.assertEqual(self.calls, [])
+
+        old["blocked"] = False
+        self.tick(self.manifest(old, new, superseded_by=links, max_attempts=2))
+        self.assertEqual(self.phases(), {"alpha": "blocked", "beta": "ready"})
+        self.assertEqual(prior["reason"], "attempt limit reached")
+        self.assertEqual((prior["attempt"], prior["run_name"]), (2, "alpha-retry-2"))
+        self.assertNotIn("alpha", self.state["leases"])
+        self.assertEqual(self.calls, [])
+
+        new["blocked"] = False
+        self.tick(self.manifest(old, new, superseded_by=links))
+        self.assertEqual(self.calls, [("beta", "ready")])
+        self.assertEqual(prior["phase"], "blocked")
+
+    def test_successor_must_start_and_cannot_mask_protected_or_needed_work(self):
+        old, new = self.job("old"), self.job("new")
+        for bad in ({"old": "old"}, {"old": "absent"}, {"old": "new", "new": "old"}):
+            with self.assertRaisesRegex(ValueError, "superseded_by"):
+                self.manifest(old, new, superseded_by=bad)
+        manifest = self.manifest(old, new, superseded_by={"old": "new"})
+        prior = flow.new_job() | dict(phase="blocked", reason="worker exited without a new commit")
+        current = flow.new_job()
+        self.state["jobs"] = {"old": prior, "new": current}
+        self.assertIn("old", flow.current_blockers(self.state, manifest))
+        current.update(phase="working", attempt=1, run_name="new")
+        self.assertEqual(flow.current_blockers(self.state, manifest), {})
+        self.assertEqual(self.scheduler.heartbeat_snapshot(manifest)["superseded_by"], {"old": "new"})
+        for protection in (dict(stage_owner="old"), dict(leases={"old": {}}),
+                           dict(stage_batch={"members": ["old"]})):
+            self.assertIn("old", flow.current_blockers(self.state | protection, manifest))
+        prior["uncertain_dispatch"] = True
+        self.assertIn("old", flow.current_blockers(self.state, manifest))
+        del prior["uncertain_dispatch"]
+        manifest["jobs"][1]["depends_on"] = ["old"]
+        self.assertIn("old", flow.current_blockers(self.state, manifest))
+        current["phase"] = "verified"
+        self.scheduler.update_waits(manifest, {}, "", "")
+        self.assertIn("no eligible work", self.state["scheduler"]["lane_wait"])
+        self.assertEqual(prior["phase"], "blocked")
+
     def stub(self, manifest, job, state):
         name = job["name"]
         record = state["jobs"][name]
@@ -237,6 +352,8 @@ class FlowTests(unittest.TestCase):
         self.tick(manifest)
         self.assertEqual(self.calls, [])
         self.assertEqual(self.scheduler.heartbeat_snapshot(manifest)["upstream"]["alpha"][0]["status"], "verified")
+        flow.save_state(peer, dict(group="fixture-agent1", jobs={}, archived_jobs={
+            "batch": flow.new_job() | dict(phase="verified", revision=pin)}))
         manifest["jobs"][0]["blocked"] = False
         self.tick(manifest)
         self.assertEqual(self.phases()["alpha"], "working")

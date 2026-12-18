@@ -11,7 +11,7 @@ Plays one scripted walk in the built Roadside-Picnic game and keeps everything
 it produced in `target/playtest/walk-<TAG>/` of the checkout.
 
 ```sh
-cd "$DF_GAME" && cargo build --profile playtest
+cd ~/Projects/roadside && cargo build --profile playtest
 $DF_FACTORY/integrations/roadside/walk/walk.sh -t hangar -x 846 -z -92 -f -g \
   -i "sleep:6 down:a sleep:16 up:a sleep:6 down:w sleep:5 up:w" -s "0.5 2"
 ```
@@ -301,8 +301,11 @@ Notes:
 - The game must be built first; a playtest build matches release speed within
   a few percent and rebuilds in under a minute.
 - All walks take the per-user GPU lock before touching the scratch save or
-  starting recorders. `-T` bounds the lock wait. If an unmanaged game is up or
-  less than 12 GiB is available, the walk refuses to launch; retry when free.
+  starting recorders. Low RAM keeps the walk in the FIFO until memory recovers
+  or the original `-T` admission deadline expires. The log shows available and
+  required GiB, including other groups' RAM reservations. The first walk stops
+  immediately if an unmanaged `roadside-picnic` process is running or the
+  process check fails. An invalid RAM measurement also stops admission.
   A crash or failure to quit returns a nonzero exit. The shared
   [agent queue](../README.md) can build and run the walk from a pinned
   revision and put its evidence in a new private `ROADSIDE_WALK_OUT` directory.

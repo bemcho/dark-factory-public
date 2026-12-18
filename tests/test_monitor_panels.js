@@ -31,7 +31,7 @@ test("the native panels start independently closed with a summary and retain con
   assert.match(html, /<dialog id="leave-run-dialog"/);
 });
 
-function dashboard({scripts = [], storage = new Map(), run = runId, prefix = "", navigation = "reload", hash = ""} = {}) {
+function dashboard({scripts = [], storage = new Map(), run = runId, prefix = "", navigation = "reload", hash = "", audioContext} = {}) {
   class Element {
     constructor(tag, attrs = "") {
       this.tag = tag;
@@ -77,7 +77,7 @@ function dashboard({scripts = [], storage = new Map(), run = runId, prefix = "",
   const el = id => elements.get(id);
   const listeners = new Map();
   const timers = [];
-  const window = {scrollY: 210, scrollTo() {}, addEventListener(event, callback) {
+  const window = {AudioContext: audioContext, scrollY: 210, scrollTo() {}, addEventListener(event, callback) {
     if (!listeners.has(event)) listeners.set(event, []);
     listeners.get(event).push(callback);
   }};
@@ -104,12 +104,15 @@ function dashboard({scripts = [], storage = new Map(), run = runId, prefix = "",
         ? panelIds.map(el) : el("detail").querySelectorAll("details[open]"),
     },
     Option: function (_, value) { this.value = value; },
+    localStorage: {
+      getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+    },
     sessionStorage: {
       getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key),
     },
     history: {replaceState(state) { this.state = state; }},
-    fetch: url => new Promise(resolve => requests.push({url, resolve})),
+    fetch: (url, options) => new Promise(resolve => requests.push({url, options, resolve})),
     AbortSignal, URLSearchParams, setInterval: callback => timers.push(callback),
     requestAnimationFrame: callback => callback(),
     isMarkdown: () => false, highlightLanguage: () => "", sourceView: String,
@@ -258,6 +261,7 @@ function snapshot() {
 test("agent assignments stay visible with history closed and distinguish stale, held and active lanes", async () => {
   const page = dashboard({scripts: ["roadside.js", "work.js", "monitor.js"]});
   const base = {group: "sample-agent1", throughput: {verified: 10, total: 14}, sync_conflict: true,
+    pending_clearances: [{job: "tide", acknowledged: true}],
     assignments: ["now", "held"], jobs: [{name: "old", phase: "ready"}, {name: "now", phase: "working"},
       {name: "held", phase: "ready", wait_reason: hostileText}]};
   await page.respond("/api/flows", {flows: [base, {...base, group: "sample-agent2", assignments: null}]});
@@ -270,6 +274,7 @@ test("agent assignments stay visible with history closed and distinguish stale, 
   assert.equal(panel.querySelector(".assignment-name").textContent, "now");
   assert.ok(text.includes(hostileText));
   assert.match(text, /Main sync conflict/);
+  assert.match(text, /Scheduling clearance · tide · acknowledged · start unconfirmed/);
   assert.doesNotMatch(text, /old/);
   assert.match(text, /sample · Agent 2.*No fresh/);
   assert.equal(text.match(/working +now/g).length, 1);
@@ -331,6 +336,123 @@ test("assignment copy includes collapsed tasks and waits, and selections survive
   render();
   await buttons()[1].listeners.click();
   assert.equal(page.evaluate("copied"), expected.replace("Lane busy", "Updated"));
+});
+
+test("activity reports follow their project and owner without changing controller assignments", async () => {
+  const page = dashboard({scripts: ["roadside.js", "work.js", "monitor.js"]});
+  const updated = 1797300000;
+  const expires = updated + 60;
+  page.evaluate(`Date.now = () => ${updated * 1000}`);
+  page.evaluate("globalThis.navigator = {clipboard: {writeText: async text => { globalThis.copied = text; }}}");
+  const flow = {group: "first-project-agent3", assignments: ["held"],
+    jobs: [{name: "held", phase: "ready", wait_reason: "Needs review"}],
+    throughput: {verified: 0, total: 1}, controller_heartbeat: updated};
+  const entry = {project: "first-project", owner: "agent3", lane: "DF-orc-2",
+    task: "External review", status: "working", note: hostileText, updated, expires};
+  const activity = [entry,
+    {...entry, task: "Follow-up", status: "planned", note: ""},
+    {...entry, project: "second-project", task: "Build assets", status: "waiting"},
+    {...entry, owner: "assets_3d", task: "Check meshes", status: "blocked"},
+    {...entry, project: "third-project", owner: "audio", task: "Mix effects", status: "done"},
+    {...entry, project: "expired-project", task: "Expired report", expires: updated},
+  ];
+  await page.respond("/api/flows", {flows: [flow, {...flow, group: "second-project-agent3",
+    controller_heartbeat: null, assignments: []}], activity});
+  const panel = page.el("flow-assignments");
+  const cards = panel.querySelectorAll(".queue-card");
+  assert.deepEqual(cards.map(card => card.children[0].children[0].textContent),
+    ["first-project · Agent 3", "second-project · Agent 3", "first-project · assets_3d", "third-project · audio"]);
+  const [first, second, delegated, independent] = cards;
+  assert.deepEqual(first.querySelectorAll(".assignment-name").map(node => node.textContent),
+    ["External review", "Follow-up", "held"]);
+  assert.deepEqual(second.querySelectorAll(".assignment-name").map(node => node.textContent), ["Build assets"]);
+  assert.equal(first.querySelector(".controller-beat").children[0].dataset.health, "healthy");
+  assert.equal(second.querySelector(".controller-beat").children[0].dataset.health, "unknown");
+  assert.ok(second.children.some(node => node.textContent === "No pending controller tasks"));
+  const report = first.querySelector(".assignment-activity");
+  assert.match(report.children[0].attributes["aria-description"], /no effect on run counts/);
+  assert.deepEqual(report.querySelectorAll(".assignment-phase").map(node => node.textContent), ["Working", "Planned"]);
+  assert.match(report.querySelector(".assignment-phase").attributes["aria-description"], /reporting lane/);
+  assert.equal(second.querySelector(".assignment-phase").textContent, "Waiting");
+  assert.equal(first.querySelectorAll(".assignment-phase").at(-1).textContent, "waiting");
+  for (const [card, name, status] of [[delegated, "Check meshes", "Blocked"], [independent, "Mix effects", "Done"]]) {
+    assert.equal(card.querySelector(".assignment-name").textContent, name);
+    assert.equal(card.querySelector(".assignment-phase").textContent, status);
+    assert.equal(card.querySelector(".controller-beat"), undefined);
+    assert.equal(card.querySelectorAll("*").some(node => node.tag === "a"), false);
+  }
+  assert.equal(report.querySelector(".assignment-activity-note").textContent, hostileText);
+  assert.deepEqual(report.querySelectorAll("*").filter(node => node.tag === "time").map(node => node.attributes.datetime),
+    [updated, expires, updated, expires].map(seconds => new Date(seconds * 1000).toISOString()));
+  await first.querySelector(".merge-copy").listeners.click();
+  const copied = page.evaluate("copied");
+  assert.match(copied, /Reported activity\nWorking External review\nReported by DF-orc-2 · Updated .* · Expires /);
+  assert.ok(copied.includes(hostileText));
+  assert.match(copied, /waiting held\nNeeds review/);
+  assert.doesNotMatch(copied, /Build assets/);
+  await panel.querySelector(".merge-copy").listeners.click();
+  assert.match(page.evaluate("copied"), /third-project · audio\nReported activity\nDone Mix effects/);
+  assert.doesNotMatch(page.evaluate("copied"), /Expired report/);
+  assert.doesNotMatch(page.el("flow-jobs").querySelectorAll("*").map(row => row.textContent).join(" "), /External review/);
+});
+
+test("a report-only dashboard preserves selection and removes expired reports on refresh", () => {
+  const page = dashboard({scripts: ["roadside.js"]});
+  const panel = page.el("flow-assignments");
+  const updated = 1797300000;
+  const expires = updated + 60;
+  const activity = [{project: "sample", owner: "agent4", lane: "DF-orc-2",
+    task: "Investigate", status: "planned", note: "", updated, expires}];
+  const render = () => page.evaluate(`renderFlows([], ${JSON.stringify(activity)})`);
+  page.evaluate(`Date.now = () => ${updated * 1000}`);
+  render();
+  assert.equal(panel.hidden, false);
+  assert.equal(page.el("flow-jobs").hidden, true);
+  const card = panel.querySelector(".queue-card");
+  assert.equal(card.children[0].children[0].textContent, "sample · Agent 4");
+  assert.equal(card.querySelector(".controller-beat"), undefined);
+  render();
+  assert.equal(panel.querySelector(".queue-card"), card);
+  page.evaluate(`Date.now = () => ${expires * 1000}`);
+  page.window.getSelection = () => ({isCollapsed: false, containsNode: node => node === panel});
+  render();
+  assert.equal(panel.querySelector(".queue-card"), card);
+  page.window.getSelection = () => null;
+  render();
+  assert.equal(panel.hidden, true);
+  assert.equal(panel.querySelector(".queue-card"), undefined);
+});
+
+test("malformed activity leaves controller cards and valid reports visible", async () => {
+  const page = dashboard({scripts: ["roadside.js", "work.js", "monitor.js"]});
+  const updated = 1797300000;
+  const entry = {project: "sample", owner: "agent2", lane: "DF-orc-2",
+    task: "Valid report", status: "done", updated, expires: updated + 60};
+  const flow = {group: "sample-agent2", assignments: ["managed"], jobs: [{name: "managed", phase: "reviewing"}],
+    throughput: {verified: 0, total: 1}, controller_heartbeat: updated};
+  page.evaluate(`Date.now = () => ${updated * 1000}`);
+  await page.respond("/api/flows", {flows: [flow], activity: [
+    {...entry, task: "Unknown status", status: "retired"},
+    {...entry, task: "Invalid update", updated: "yesterday"},
+    {...entry, task: "Invalid expiration", expires: Number.MAX_SAFE_INTEGER},
+    null,
+    entry,
+  ]});
+  const card = page.el("flow-assignments").querySelector(".queue-card");
+  assert.equal(card.querySelector(".controller-beat").children[0].dataset.health, "healthy");
+  assert.deepEqual(card.querySelectorAll(".assignment-name").map(node => node.textContent), ["Valid report", "managed"]);
+});
+
+test("reconciled assignments are done without claiming delivery", async () => {
+  const page = dashboard({scripts: ["roadside.js", "work.js", "monitor.js"]});
+  const state = snapshot();
+  state.tasks.report.status = "completed";
+  state.tasks.report.assignment_completion = {proof: {verified_head: "abcd1234"}};
+  await page.respond("/api/status", state);
+  assert.equal(page.summary("task-board"), "0 to do · 0 current · 0 needs attention · 2 done");
+  assert.equal(page.summary("selected-run"), hostileText + " · 1/2 delivered · 1 reconciled");
+  assert.equal(page.summary("task-detail"), "Report · completed");
+  assert.ok(page.el("detail").querySelectorAll("*").some(row => row.children.includes("abcd1234")));
 });
 
 test("journal, selection, queue and flow changes update closed summaries independently", async () => {
@@ -572,4 +694,235 @@ test("assignment phases distinguish code review from automated integration check
   assert.equal(byPhase.verify.textContent, "awaiting integration checks");
   assert.equal(byPhase.verifying.textContent, "integration checks");
   assert.match(byPhase.verifying.attributes["aria-description"], /builds, tests or playtests/);
+});
+
+test("approval popup keeps its pinned scope, defers and requires a separate click for each job", async () => {
+  const page = dashboard({scripts: ["approvals.js"]});
+  const get = name => page.el("approval-" + name);
+  const dialog = get("dialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.listeners.close(); };
+  get("inbox").classList.toggle = () => {};
+  const url = "/api/approvals";
+  const first = {id: "a", job: "labels", token: "one", project: "demo", lane: "agent4",
+    issued: 1234, revision: "a".repeat(40), paths: Array.from({length: 44}, (_, i) => "fixtures/" + i + "/" + "x".repeat(200)), scope: hostileText};
+  const second = {...first, id: "b", job: "walk", token: "two"};
+  const feed = {enabled: true, requests: [first, second], history: []};
+  await page.respond(url, feed);
+  assert.equal(dialog.open, true);
+  assert.equal(get("scope").textContent, hostileText);
+  assert.equal(get("files").textContent, first.paths.join("\n"));
+  get("close").onclick();
+  assert.equal(page.requests.length, 0);
+  get("inbox").onclick();
+  get("select").value = second.id;
+  get("select").onchange();
+  dialog.listeners.close(); // queued close from the previous opening
+  assert.equal(get("job").textContent, "walk");
+  get("approve").onclick();
+  get("approve").onclick();
+  assert.equal(page.requests.length, 1);
+  const {headers, body} = page.requests[0].options;
+  assert.equal(headers["X-Dark-Factory-Approval"], second.token);
+  assert.deepEqual(JSON.parse(body), {id: "b", project: "demo", status: "approved", note: ""});
+  await page.respond(url, {...second, status: "approved"});
+  await page.respond(url, {...feed, requests: [first]});
+  assert.equal(get("detail").hidden, true);
+  get("next").onclick();
+  assert.equal(get("job").textContent, "labels");
+  assert.equal(page.requests.length, 0);
+});
+
+test("approval chime sounds once per new batch, survives reload and respects mute and autoplay", async () => {
+  const tones = [], storage = new Map();
+  function browser(state) {
+    class AudioContext {
+      constructor() { this.state = state; this.currentTime = 1; }
+      async resume() { this.state = "running"; }
+      createOscillator() {
+        return {frequency: {}, connect: gain => gain,
+          start() { tones.push(this.frequency.value); }, stop() {}};
+      }
+      createGain() {
+        return {connect() {}, gain: {setValueAtTime() {}, linearRampToValueAtTime() {},
+          exponentialRampToValueAtTime() {}}};
+      }
+    }
+    const page = dashboard({scripts: ["approvals.js"], storage, audioContext: AudioContext});
+    const get = name => page.el("approval-" + name);
+    const dialog = get("dialog");
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; dialog.listeners.close(); };
+    get("inbox").classList.toggle = () => {};
+    const poll = page.timers.at(-1);
+    async function feed(...ids) {
+      if (!page.requests.length) poll();
+      const requests = ids.map(id => ({id, token: id, project: id, lane: "agent1", job: "test",
+        issued: 1234, revision: "a".repeat(40), paths: ["file"], scope: "scope"}));
+      await page.respond("/api/approvals", {enabled: true, requests, history: []});
+      dialog.close();
+    }
+    return {get, feed};
+  }
+
+  const page = browser("running");
+  await page.feed("one", "two");
+  await page.feed("one", "two");
+  page.get("inbox").onclick();
+  page.get("close").onclick();
+  assert.deepEqual(tones, [660, 880]);
+  const reload = browser("running");
+  await reload.feed("one", "two");
+  assert.equal(tones.length, 2);
+  await reload.feed("three");
+  assert.equal(tones.length, 4);
+  reload.get("sound").onclick();
+  await browser("running").feed("muted");
+  assert.equal(tones.length, 4);
+  storage.clear();
+  const blocked = browser("suspended");
+  await blocked.feed("new");
+  assert.equal(tones.length, 4);
+  assert.equal(blocked.get("sound").textContent, "Enable sound");
+  blocked.get("sound").onclick();
+  await settle();
+  assert.equal(tones.length, 6);
+  assert.equal(blocked.get("sound").textContent, "Mute sound");
+});
+
+function operatorPage() {
+  const page = dashboard({scripts: ["approvals.js"]});
+  const get = name => page.el("approval-" + name);
+  const chat = name => page.el("question-" + name);
+  const dialog = get("dialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.listeners.close(); };
+  get("inbox").classList.toggle = () => {};
+  const poll = page.timers.at(-1);
+  async function feed(questions, requests = [], unavailable = []) {
+    if (!page.requests.length) poll();
+    await page.respond("/api/approvals", {enabled: true, requests, history: [], questions, unavailable});
+  }
+  return {page, get, dialog, chat, feed, poll};
+}
+
+const promptA = {id: "a", token: "one", project: "demo", sender: "agent4", issued: 1234, question: hostileText};
+const promptB = {...promptA, id: "b", token: "two", project: "other", question: "Second?"};
+
+test("question chat keeps per-question drafts, minimizes and clears on a CLI answer", async () => {
+  const {chat, feed, page} = operatorPage();
+  await feed([promptA, promptB]);
+  assert.equal(chat("count").textContent, "2");
+  assert.equal(chat("text").textContent, hostileText);
+  assert.equal(chat("chat").hidden, false);
+  chat("reply").value = "first draft";
+  chat("minimize").onclick();
+  await feed([promptA, promptB]);
+  assert.equal(chat("chat").hidden, true);
+  chat("toggle").onclick();
+  chat("select").value = "b";
+  chat("select").onchange();
+  assert.equal(chat("reply").value, "");
+  chat("reply").value = "second draft";
+  await feed([promptA], [], ["other"]);
+  assert.equal(chat("send").disabled, true);
+  assert.equal(chat("reply").value, "second draft");
+  chat("select").value = "a";
+  chat("select").onchange();
+  assert.equal(chat("send").disabled, false);
+  chat("select").value = "b";
+  chat("select").onchange();
+  assert.equal(chat("send").disabled, true);
+  await feed([promptA]);
+  assert.equal(chat("reply").value, "first draft");
+  assert.equal(chat("count").textContent, "1");
+  await feed([]);
+  assert.equal(chat("dock").hidden, true);
+  assert.equal(chat("chat").hidden, true);
+  assert.equal(chat("reply").value, "");
+  assert.equal(page.requests.length, 0);
+});
+
+test("chat sends one pinned reply, rejects a stale poll and closes after the last answer", async () => {
+  const {chat, page, feed, poll} = operatorPage();
+  await feed([promptA, promptB]);
+  chat("send").onclick();
+  assert.equal(page.requests.length, 0);
+  chat("reply").value = "Yes";
+  poll();
+  chat("send").onclick();
+  chat("send").onclick();
+  assert.equal(page.requests.length, 2);
+  assert.deepEqual(JSON.parse(page.requests[1].options.body),
+    {id: "a", project: "demo", status: "answered", note: "Yes"});
+  assert.equal(page.requests[1].options.headers["X-Dark-Factory-Approval"], "one");
+  await page.respond("/api/questions", {status: "answered"});
+  assert.equal(chat("text").textContent, "Second?");
+  assert.equal(chat("reply").value, "");
+  await feed([promptA, promptB]);
+  assert.equal(chat("count").textContent, "1");
+  await feed([promptB]);
+  chat("reply").value = "No";
+  chat("send").onclick();
+  await page.respond("/api/questions", {error: "Try again"}, false);
+  await feed([promptB]);
+  assert.equal(chat("reply").value, "No");
+  assert.equal(chat("status").textContent, "Try again");
+  chat("send").onclick();
+  await page.respond("/api/questions", {status: "answered"});
+  assert.equal(chat("dock").hidden, true);
+  assert.equal(chat("count").textContent, "0");
+});
+
+test("approval popup closes on final approval, decline or external resolution", async () => {
+  const approval = {...promptA, lane: "agent4", job: "labels", paths: ["file"], scope: "scope"};
+  for (const action of ["approve", "decline", "external"]) {
+    const {get, dialog, feed, page} = operatorPage();
+    await feed([], [approval]);
+    assert.equal(dialog.open, true);
+    if (action === "external") {
+      await feed([], [], ["demo"]);
+      assert.equal(dialog.open, true);
+      await feed([]);
+    } else {
+      get(action).onclick();
+      await page.respond("/api/approvals", {});
+    }
+    assert.equal(dialog.open, false);
+    assert.equal(get("inbox").textContent, "Approvals · 0");
+  }
+});
+
+test("choice questions show agent recommendations, never auto-select and keep drafts", async () => {
+  const {chat, feed, page} = operatorPage();
+  const single = {...promptA, options: [hostileText, "Light"], recommended: [1], multiple: false};
+  const multi = {...promptB, options: ["Mint", "Sky", "Rose"], recommended: [1, 3], multiple: true};
+  const rows = () => chat("options").children;
+  const switchTo = id => { chat("select").value = id; chat("select").onchange(); };
+  await feed([single, multi]);
+  assert.equal(chat("reply").hidden, true);
+  assert.equal(chat("choices").hidden, false);
+  assert.equal(rows()[0].children[1].textContent, hostileText);
+  assert.equal(rows()[0].children[2].textContent, "Agent recommends");
+  assert.equal(rows()[1].children.length, 2);
+  assert.ok(rows().every(row => row.children[0].type === "radio" && !row.children[0].checked));
+  chat("send").onclick();
+  assert.equal(page.requests.length, 0);
+  rows()[1].children[0].checked = true;
+  switchTo("b");
+  assert.ok(rows().every(row => row.children[0].type === "checkbox" && !row.children[0].checked));
+  assert.equal(rows()[2].children[2].textContent, "Agent recommends");
+  rows()[0].children[0].checked = rows()[2].children[0].checked = true;
+  switchTo("a");
+  assert.equal(rows()[1].children[0].checked, true);
+  switchTo("b");
+  await feed([single, multi]);
+  chat("send").onclick();
+  assert.equal(JSON.parse(page.requests[0].options.body).note, "Mint\nRose");
+  await page.respond("/api/questions", {status: "answered"});
+  assert.equal(rows()[1].children[0].checked, true);
+  await feed([promptB]);
+  assert.equal(chat("choices").hidden, true);
+  assert.equal(chat("reply").hidden, false);
+  assert.equal(chat("reply").value, "");
 });

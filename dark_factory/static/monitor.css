@@ -88,7 +88,7 @@ h2 { font-size: 1.1rem; letter-spacing: -.025em; margin-bottom: .8rem; }
 .pill { display: inline-block; justify-self: start; width: fit-content; background: light-dark(#e8ece6, #35453c); color: light-dark(#394941, #cfdfd3); padding: .14rem .39rem; border-radius: .25rem; font-size: .72rem; font-weight: 720; }
 .pill.running, .pill.delivering { background: var(--blue); color: light-dark(#304970, #c2dcff); }
 .pill.blocked, .pill.interrupted, .pill.revision-required, .pill.awaiting-approval, .pill.awaiting-supervisor { background: var(--amber); color: light-dark(#73541d, #f4d79a); }
-.pill.review, .pill.accepted, .pill.ready, .pill.delivered { background: var(--green); color: light-dark(#255333, #b7ebbe); }
+.pill.review, .pill.accepted, .pill.ready, .pill.delivered, .pill.completed { background: var(--green); color: light-dark(#255333, #b7ebbe); }
 .column .empty { padding: .65rem .2rem; }
 .inspection { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: .65rem; margin-top: .65rem; align-items: start; }
 .panel { min-width: 0; border: 1px solid var(--line); background: var(--panel); border-radius: .65rem; padding: 1.1rem; }

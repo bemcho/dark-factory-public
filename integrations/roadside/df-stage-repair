@@ -21,7 +21,8 @@ def prepare(manifest_path, owner, repair, ident, reason, *, follow_up=False, res
         require(path.is_file() and path.resolve() == path, "existing flow state is required")
         state = flow.load_state(path, group)
         scheduler = flow.Flow(path, state, registry, flow.recovery_docs(state), manifest_path=manifest_path)
-        prepare_stage_repair(scheduler, manifest, owner, repair, ident, reason, follow_up=follow_up, resume=resume)
+        prepare_stage_repair(scheduler, manifest, owner, repair, ident, reason, follow_up=follow_up, resume=resume,
+                             allow_cancelled=True)
 
 
 def main(argv=None):
@@ -29,7 +30,7 @@ def main(argv=None):
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--job", required=True, help="blocked integration stage owner")
     parser.add_argument("--repair", required=True, help="independent staged job with a review PASS")
-    parser.add_argument("--receipt", required=True, help="failed build, test, gate or final verify pwq job ID")
+    parser.add_argument("--receipt", required=True, help="failed phase or operator-cancelled batch test pwq job ID")
     parser.add_argument("--reason", required=True, help="operator reason recorded with the failed receipt")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true", help="resume a prepared repair blocked by external dependency replay")

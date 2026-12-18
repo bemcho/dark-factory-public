@@ -32,6 +32,191 @@ class ProjectTests(unittest.TestCase):
             path.write_text(json.dumps(beat))
         return supervisor.supervise_lanes("demo", ["one", "two"], self.root, self.state, now)
 
+    def stage_notice(self, *, project="demo", ack=True, pin=None, created=1300):
+        group = f"{project}-one"
+        folder = self.root / "flows" / group
+        folder.mkdir(parents=True, exist_ok=True)
+        receipt, incident = "a" * 32, "b" * 32
+        owner = dict(phase="blocked", job_id=receipt, updated=1)
+        repair = dict(phase="blocked", reason="worker exited without a new commit", updated=80,
+                      attempt=1, spec={"repair_for": "task"})
+        request = dict(status="delivered", id=incident, created=80)
+        supervisor.durable_json(folder / "state.json", dict(
+            group=group, stage_owner="task", jobs=dict(task=owner, fix=repair),
+            escalation=dict(request=request, covered={"task": "fingerprint"})))
+        args = dict(blocked_stage_id=receipt, manifest_job_ids=["task", "fix"])
+        if project == "demo":
+            for now in (1, 601, 1201):
+                with patch("time.time", return_value=now):
+                    self.tick(now, **args)
+            for msg in channel.inbox(project, channel.PROJECT_OWNER):
+                channel.ack(project, channel.PROJECT_OWNER, msg["id"])
+        supervisor.channel_relay.subscribe(project, "one")
+        with patch("time.time", return_value=created):
+            msg = channel.send(project, channel.PROJECT_OWNER, "one", f"private details {pin or incident}.")
+        if ack:
+            channel.ack(project, "one", msg["id"])
+        return msg, args
+
+    def test_acknowledged_decision_after_old_followup_requires_real_progress(self):
+        msg, args = self.stage_notice()
+        before = json.loads(self.state.read_text())["one"]
+        self.tick(1899, **args)
+        self.assertFalse(channel.inbox("demo", channel.PROJECT_OWNER))
+        self.tick(1900, **args)
+        notice, = channel.inbox("demo", channel.PROJECT_OWNER)
+        for word in (msg["id"], "one/task", "a" * 32, "acknowledged", "fix", "retry_workers"):
+            self.assertIn(word, notice["text"])
+        self.assertNotIn("private", notice["text"])
+        self.assertEqual(json.loads(self.state.read_text())["one"]["wake_at"], before["wake_at"])
+        channel.ack("demo", channel.PROJECT_OWNER, notice["id"])
+        self.state.unlink()
+        for now in (1901, 2501, 3101, 5000):
+            self.tick(now, **args)
+        self.assertFalse(channel.inbox("demo", channel.PROJECT_OWNER))
+
+    def test_accepted_without_ack_defers_uncertain_delivery_and_credit_waits(self):
+        msg, args = self.stage_notice(ack=False, pin="a" * 32)
+        relay = supervisor.channel_relay
+        relay.claim("demo", "one")
+        self.tick(1900, **args)
+        self.assertFalse(channel.inbox("demo", channel.PROJECT_OWNER))
+        with channel._connection("demo", write=True) as db:
+            db.execute("UPDATE relay SET pending=NULL WHERE lane='one'")
+        self.credit.side_effect = lambda project, lane: [{"scope":"supervisor"}] if lane == channel.PROJECT_OWNER else []
+        self.tick(1901, **args)
+        self.assertFalse(channel.inbox("demo", channel.PROJECT_OWNER))
+        self.credit.side_effect = None
+        self.tick(1902, **args)
+        notice, = channel.inbox("demo", channel.PROJECT_OWNER)
+        self.assertIn("without acknowledgement", notice["text"])
+        self.assertIn(msg["id"], notice["text"])
+        channel.ack("demo", "one", msg["id"])
+        self.tick(2000, **args)
+        self.assertEqual(len(channel.inbox("demo", channel.PROJECT_OWNER)), 1)
+
+    def test_only_direct_coordinator_notices_count_and_latest_one_wins(self):
+        _, args = self.stage_notice()
+        with patch("time.time", return_value=1400):
+            msg = channel.send("demo", "DF-orc-2", "one", "a" * 32)
+            channel.ack("demo", "one", msg["id"])
+            for sender in ("two", "DF-orc-2-extra"):
+                peer = channel.send("demo", sender, "one", "a" * 32)
+                channel.ack("demo", "one", peer["id"])
+        self.tick(1900, **args)
+        self.assertFalse(channel.inbox("demo", channel.PROJECT_OWNER))
+        self.tick(2000, **args)
+        notice, = channel.inbox("demo", channel.PROJECT_OWNER)
+        self.assertIn(msg["id"], notice["text"])
+
+    def test_stage_notice_requires_current_pin_and_no_progress(self):
+        msg, args = self.stage_notice(pin="b" * 33)
+        self.tick(1900, **args)
+        other, _ = self.stage_notice(project="other")
+        self.tick(2000, **args)
+        self.assertFalse(channel.inbox("demo", channel.PROJECT_OWNER))
+        with patch("time.time", return_value=2100):
+            decision = channel.send("demo", channel.PROJECT_OWNER, "one", "a" * 32)
+        channel.ack("demo", "one", decision["id"])
+        self.tick(2700, {"working": 1}, **args)
+        path = self.root / "flows/demo-one/state.json"
+        state = json.loads(path.read_text())
+        state["jobs"]["fix"]["updated"] = 2700
+        supervisor.durable_json(path, state)
+        for now in (2701, 3301, 3901):
+            self.tick(now, **args)
+        self.assertFalse(channel.inbox("demo", channel.PROJECT_OWNER))
+        for project in ("other", "late"):
+            if project == "late":
+                self.stage_notice(project=project)
+            folder = self.root / "flows" / f"{project}-one"
+            for now in (1400, 2000, 2600, 3200):
+                supervisor.durable_json(folder / "heartbeat.json", dict(
+                    event="heartbeat", group=folder.name, timestamp=now, counts={"blocked":2}, **args))
+                supervisor.supervise_lanes(project, ["one"], self.root, self.root / (project + ".json"), now)
+            alerts = [m for m in channel.inbox(project, channel.PROJECT_OWNER) if "acknowledged" in m["text"]]
+            self.assertEqual(len(alerts), 1)
+        self.assertFalse(channel.inbox("demo", channel.PROJECT_OWNER))
+
+    def test_clearance_follows_the_named_job_after_ack_and_restart(self):
+        from dark_factory import clearances
+        lead = channel.PROJECT_OWNER
+        with patch("time.time", return_value=100):
+            row = clearances.issue("demo", lead, "one", "tide", "slot", "Check scope")
+        channel.ack("demo", "one", row["id"])
+        self.tick(699, {"working": 1})
+        self.assertEqual(len(channel.recent("demo")), 1)
+        with patch("time.time", return_value=700):
+            self.tick(700, {"working": 1})
+        notice, = channel.inbox("demo", "one")
+        self.assertIn("tide", notice["text"])
+        channel.ack("demo", "one", notice["id"])
+        self.state.unlink(missing_ok=True)
+        for now in (1299, 1300, 1301):
+            self.tick(now, {"working": 1})
+        escalation, = channel.inbox("demo", lead)
+        self.assertIn("tide", escalation["text"])
+        self.assertEqual(len(channel.recent("demo")), 3)
+        path = self.root / "flows/demo-one/state.json"
+        (self.root / "2026-12-15-tide-factory").mkdir()
+        start = dict(type="progress", task_id="tide", timestamp="1970-01-01T00:02:00+00:00",
+                     launch=dict(id="id", role="worker", phase="start"))
+        spawn = dict(type="progress", task_id="tide", process=dict(launch_id="id", pid=42))
+        journal = dict(project=dict(project_group=dict(id="demo-one")), events=[start])
+        self.enterContext(patch.object(supervisor, "read_run", return_value=journal))
+
+        def report(phase, updated, **beat):
+            task = dict(phase=phase, attempt=1, updated=updated, run_name="tide")
+            supervisor.durable_json(path, dict(group="demo-one", jobs={"tide": task}, docs_root=str(self.root)))
+            self.tick(1400, {phase: 1}, manifest_job_ids=["tide"], **beat)
+        report("working", 1399)  # launch intent alone
+        journal["events"].append(spawn)
+        start["launch"]["role"] = "reviewer"
+        report("working", 1399)
+        start["launch"]["role"] = "worker"
+        start["timestamp"] = "1970-01-01T00:01:00+00:00"
+        report("working", 1399)
+        start["timestamp"] = "1970-01-01T00:02:00+00:00"
+        report("working", 80)
+        report("ready", 1399)
+        report("working", 1399, timestamp=1200)
+        self.assertEqual(len(clearances.listing("demo")), 1)
+        report("working", 1399)
+        self.assertEqual(clearances.listing("demo"), [])
+        self.assertEqual(clearances.listing("demo", True)[0]["status"], "started")
+
+    def test_clearance_respects_credit_waits(self):
+        from dark_factory import clearances
+        with patch("time.time", return_value=100):
+            clearances.issue("demo", channel.PROJECT_OWNER, "one", "tide", "slot", "Check scope")
+        self.credit.side_effect = lambda project, lane: [{"scope": "supervisor"}] if lane == "one" else []
+        self.tick(800, {"working": 1})
+        self.assertEqual(len(channel.recent("demo")), 1)
+
+    def test_refill_reports_exhausted_review_without_private_feedback(self):
+        refill = "a" * 32
+        self.tick(100, idle_refill_id=refill)
+        task = dict(phase="blocked", reason="review requested repair; retry limit reached", attempt=3,
+                    revision="d" * 40, feedback="private", updated=99)
+        path = self.root / "flows/demo-one/state.json"
+        supervisor.durable_json(path, dict(group="demo-one", jobs={"task": task}))
+        self.tick(700, idle_refill_id=refill)
+        notice, = channel.inbox("demo", channel.PROJECT_OWNER)
+        for word in ("task", "3", "successor", "dddddddd", "independent review"):
+            self.assertIn(word, notice["text"])
+        self.assertNotIn("private", notice["text"])
+
+    def test_retired_lane_clears_incident_and_changed_evidence_restores_supervision(self):
+        self.tick(100)
+        lane = self.root / "flows/demo-one"
+        supervisor.durable_json(lane / "state.json", dict(group=lane.name, jobs={"task": dict(phase="verified")}))
+        supervisor.durable_json(lane / "retired.json", dict(group=lane.name, last_heartbeat=101))
+        self.relay.side_effect = lambda project, lane: {"bound": lane == "two"}
+        self.assertFalse(self.tick(101, {"verified": 1}))
+        self.assertEqual(json.loads(self.state.read_text()), {})
+        self.assertIn("one", self.tick(102))
+        self.assertFalse(channel.recent("demo"))
+
     def test_named_hold_explains_release_when_dependencies_clear(self):
         hold = dict(by="one", since="1970-01-01T00:00:01Z", reason="reserve file", until="peer stages")
         wait = dict(phase="ready", reason="manifest blocker present", since=1, hold=hold, dependencies_met=False)

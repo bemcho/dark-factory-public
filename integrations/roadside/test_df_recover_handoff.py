@@ -230,21 +230,159 @@ class HandoffRecoveryTests(unittest.TestCase):
         # Build the persisted fingerprint using the old controller's field order.
         fields = ["worker_launch", record["reason"], 1, record["revision"], None, None, record["run_name"], None, None]
         fingerprint = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
-        request = dict(id="00000000000000000000000000000001", created=1797180293, status="delivered", count=1)
+        request = dict(id="255308b6caf1c55e4501614617243200", created=1797180293, status="delivered", count=1)
         self.state["escalation"] = {"covered": {self.name: fingerprint}, "request": request}
         self.save()
         self.journal = [self.journal_event(self.name, "working", 1797180100000000)]
         messages = (
             f"{self.group}: 2 active, 1 pending writers, cap 3",
             f"{self.name} advanced to blocked ({record['reason']})",
-            "Wait demo-report (awaiting verified dependencies: demo-table)",
-            f"Wait agent4-demo-claim (awaiting verified dependencies: {self.name})",
+            "Wait b030-ping-pair (awaiting verified dependencies: b030-contact-frame)",
+            f"Wait agent4-sampler-claim (awaiting verified dependencies: {self.name})",
             f"Supervisor escalation {request['id']} (delivered, 1 blockers)",
             "Next batch requested: 0 ready (threshold 1, delivered)",
         )
         self.journal.extend(self.journal_event(self.name, "", 1797180294654515 + index, MESSAGE=message,
                                                _STREAM_ID="stream")
                             for index, message in enumerate(messages))
+
+    def admission_fixture(self, *, sync=True):
+        self.registry.root.parent.chmod(0o700)
+        self.registry.root.chmod(0o700)
+        from dark_factory import approvals
+        with patch.dict(os.environ, self.env, clear=True):
+            receipt = approvals.request("fixture", "agent1", "agent1", self.name, "first",
+                                        self.head(self.source), ["source.txt"], "One worker.")
+            self.approval = receipt["id"]
+            approvals.finish("fixture", self.approval, "approved", "", expected=receipt)
+        raw = json.loads(self.manifest_path.read_text())
+        raw["jobs"][0].update(paths=["source.txt"], write_scope=["source.txt"],
+                              outcome=f"Make the fixture change (DF approval {self.approval[:8]})")
+        self.write(self.manifest_path, raw)
+        self.manifest = flow.read_manifest(self.manifest_path)
+        self.state.update(docs_root=str(self.docs), worktree_root=str(self.root), leases={})
+        self.state["jobs"].pop(self.peer)
+        self.state["jobs"][self.name] = flow.new_job() | dict(
+            phase="blocked", reason=actions.ambiguous_worker_base(self.name, self.branch),
+            spec=flow.identity(self.manifest["jobs"][0]))
+        self.save()
+        if sync:
+            self.git(self.integration, "merge", "--no-ff", "--no-edit", self.name)
+
+    def readmit(self, project="fixture", *, apply=True):
+        args = [str(self.manifest_path), "--job", self.name, "--project", project,
+                "--readmit-approval", self.approval]
+        if apply:
+            args.extend(["--apply", "--confirm-no-launcher", "--reason", "Integration synchronized"])
+        return self.invoke(args)
+
+    def test_readmit_only_first_dispatch_and_pin_launch(self):
+        self.admission_fixture()
+        before = self.state_path.read_bytes()
+        preview = self.readmit(apply=False)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(before, self.state_path.read_bytes())
+        result = self.readmit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after = flow.load_state(self.state_path, self.group)
+        record = after["jobs"][self.name]
+        self.assertEqual((record["phase"], record["attempt"], record["revision"]),
+                         ("ready", 0, self.head(self.source)))
+        self.assertEqual(record["admission_recovery"]["blocked_reason"], self.state["jobs"][self.name]["reason"])
+        self.assertEqual(after["stage_batch"], self.state["stage_batch"])
+        self.assertNotEqual(self.readmit().returncode, 0)
+        job = self.manifest["jobs"][0]
+        with patch.dict(os.environ, self.env, clear=True), patch.object(actions, "launch_process") as launch:
+            result = actions._start_worker(self.manifest, job, record, 1)
+            self.assertEqual(result["attempt"], 1)
+            launch.assert_called_once()
+            self.assertIn(f"--expected-head={record['revision']}", launch.call_args.args[0])
+            self.assertIn(f"--expected-branch={self.name}", launch.call_args.args[0])
+            self.commit(self.source, "moved")
+            with self.assertRaisesRegex((ValueError, RuntimeError), "revision"):
+                actions._start_worker(self.manifest, job, record, 1)
+            launch.assert_called_once()
+
+    def test_readmit_revalidates_receipt_brief_and_run_at_dispatch(self):
+        from dark_factory import approvals
+        self.admission_fixture()
+        self.assertEqual(self.readmit().returncode, 0)
+        after = flow.load_state(self.state_path, self.group)
+        job = self.manifest["jobs"][0]
+        changed = deepcopy(self.manifest)
+        changed["jobs"][0]["outcome"] = "changed"
+        with self.assertRaisesRegex(ValueError, "execution fields"):
+            flow.validate_reload(changed, self.branch, after)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(actions, "launch_process") as launch:
+            brief = Path(job["brief"])
+            original = brief.read_text()
+            brief.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "brief changed"):
+                actions.advance(self.manifest, job, after)
+            brief.write_text(original)
+            journal = self.docs / f"2000-01-01-{self.name}-factory" / "run" / "events.json"
+            self.write(journal, [])
+            with self.assertRaisesRegex(RuntimeError, "run reservation"):
+                actions.advance(self.manifest, job, after)
+            approvals.request("fixture", "agent1", "agent1", self.name, "new",
+                              self.head(self.source), ["other.txt"], "New request")
+            with self.assertRaisesRegex(ValueError, "current owner approval"):
+                actions.advance(self.manifest, job, after)
+            launch.assert_not_called()
+
+    def test_readmit_refuses_different_approval_with_same_files_and_pin(self):
+        from dark_factory import approvals
+        self.admission_fixture()
+        with patch.dict(os.environ, self.env, clear=True):
+            receipt = approvals.request("fixture", "agent1", "agent1", self.name, "new",
+                                        self.head(self.source), ["source.txt"], "Different work.")
+            self.approval = receipt["id"]
+            approvals.finish("fixture", self.approval, "approved", "", expected=receipt)
+        self.assertIn("exact DF approval", self.readmit().stderr)
+
+    def test_readmit_checks_approval_scope_and_attestation(self):
+        self.admission_fixture()
+        args = [str(self.manifest_path), "--job", self.name, "--project", "fixture",
+                "--readmit-approval", self.approval, "--apply"]
+        self.assertIn("confirm-no-launcher", self.invoke(args).stderr)
+        raw = json.loads(self.manifest_path.read_text())
+        raw["jobs"][0].update(paths=["other.txt"], write_scope=["other.txt"])
+        self.write(self.manifest_path, raw)
+        self.state["jobs"][self.name]["spec"] = flow.identity(flow.read_manifest(self.manifest_path)["jobs"][0])
+        self.save()
+        self.assertIn("write scope", self.readmit().stderr)
+
+    def test_readmit_rejects_ambiguous_dirty_or_unapproved_checkout(self):
+        self.admission_fixture(sync=False)
+        before = self.state_path.read_bytes()
+        self.assertIn("merge base", self.readmit().stderr)
+        self.git(self.integration, "merge", "--no-ff", "--no-edit", self.name)
+        self.assertNotEqual(self.readmit("another").returncode, 0)
+        with flow.controller_lock(self.registry, self.group):
+            self.assertNotEqual(self.readmit().returncode, 0)
+        (self.source / "dirty").touch()
+        self.assertIn("not clean", self.readmit().stderr)
+        self.assertEqual(before, self.state_path.read_bytes())
+
+    def test_readmit_refuses_dispatch_evidence_lease_or_changed_job(self):
+        self.admission_fixture()
+        record = self.state["jobs"][self.name]
+        for extra in (dict(attempt=1), dict(uncertain_dispatch=True), dict(handoff_result_id="f" * 32),
+                      dict(reason="other failure"), dict(spec=record["spec"] | {"outcome": "changed"})):
+            with self.subTest(extra=extra):
+                self.state["jobs"][self.name] = record | extra
+                self.save()
+                before = self.state_path.read_bytes()
+                self.assertNotEqual(self.readmit().returncode, 0)
+                self.assertEqual(before, self.state_path.read_bytes())
+        self.state["jobs"][self.name] = record
+        self.state["leases"][self.name] = {"line": "agent1"}
+        self.save()
+        self.assertIn("lease", self.readmit().stderr)
+        self.state["leases"].clear()
+        self.save()
+        (self.docs / f"2000-01-01-{self.name}-factory").mkdir()
+        self.assertIn("reservation", self.readmit().stderr)
 
     def test_release_one_at_a_time_and_preserve_failed_stage_and_approvals(self):
         original_manifest = self.manifest_path.read_bytes()

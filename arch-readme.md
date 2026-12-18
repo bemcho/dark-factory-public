@@ -74,6 +74,14 @@ to reconstruct the sequence after an interruption.
 | Submit candidate | The worker identifies an exact Git commit or directory digest and attaches evidence keyed to that identity. The task enters `review`. |
 | Review and approve | A different reviewer checks the candidate. Rejection permits a fresh attempt. Acceptance requires passing evidence for every named check and any required human QA. The task waits for approval of that identity and destination. |
 | Deliver | The CLI records delivery intent, applies or reconciles the external change, verifies it, and records the receipt. Dependent tasks can now become ready. |
+| Reconcile an assignment | The [retirement sweep](integrations/roadside/df-retire.md) can close an outstanding writer after the verified integration revision lands on local main. The journal stores the exact attempt and proof as `completed`. Only delivery unlocks dependencies. |
+
+The global timer discovers Git destinations in registered journals and groups
+them by their common Git directory. Registry scope records identify unrelated
+unavailable runs. Ambiguous ownership blocks removal. Each removal rechecks the
+live registry, flow protections, checkout identity and ancestry under locks.
+
+The optional flow controller records a scoped [plan alternative](integrations/roadside/df-flow.md#recover-within-an-approved-plan) before dispatch. It pins the branch and brief, persists one recovery decision and sends each new candidate through checks and independent review. Explicit successor links affect the live blocker list. The predecessor keeps its own evidence and dependency status.
 
 If a Git target advances, a recorded `rebase` updates the pinned base and preserves the earlier history. For a stale-base delivery block, the CLI serializes with delivery and checks the clean linked worktrees and target ancestry before superseding the old delivery record. The current attempt integrates the new base and supplies fresh evidence, review and approval. Use `packet TASK` to see the current delivery specification after a rebase. [State transitions and RunStore](dark_factory/state.py) · [Handoff contract](README.md#local-contract)
 
@@ -103,7 +111,10 @@ After an interruption, inspect `status` and `packet TASK` in the same run. Retry
 | [Monitor](dark_factory/monitor.py) and [browser assets](dark_factory/static/) | Serve the local board and its JSON endpoints. Requests for state, history, and evidence are scoped to the selected run. The default monitor is read-only. |
 | [Project files](dark_factory/project_files.py), [preview content](dark_factory/preview_content.py) and [implementation previews](dark_factory/implementation_preview.py) | Resolve source files, diffs and captured media against an identified snapshot. Operator feedback is tied to the exact preview the user saw. |
 | [Merge history](dark_factory/merge_history.py) | Verify local Git receipts against the destination history for the merged-work panel. |
-| [Human QA](dark_factory/qa_http.py) and [operator verdicts](dark_factory/verdict_http.py) | Handle the two opt-in browser write paths. Required QA participates in candidate acceptance. An operator verdict records feedback on the displayed implementation. |
+| [Human QA](dark_factory/qa_http.py) and [operator verdicts](dark_factory/verdict_http.py) | Required QA participates in candidate acceptance. An operator verdict records feedback on the displayed implementation. |
+| [Claude question watcher](dark_factory/claude_questions.py) | One optional watcher follows a bound session from its first registration offset. It maps top-level `AskUserQuestion` calls to stable per-project and per-lane question IDs. Matching tool results close pending mirrors through the same channel API. Dashboard replies use the lane relay. No terminal input is injected. |
+| [Agent questions](dark_factory/questions.py) | The same project discovery and five-second inbox poll return pending questions. Optional choices, selection mode and recommended positions are bound to the question token. The channel validates selected labels before storing the reply. A browser reply through `POST /api/questions` or a CLI `answer` closes the question and queues a notice for its sender atomically. The first reply wins. The chat clears on the next successful poll, retaining pending items for unavailable channels. Questions have separate records and cannot authorize a job. |
+| [Scope approvals](dark_factory/approvals.py) and [approval HTTP](dark_factory/approval_http.py) | The opt-in inbox discovers channels across runs, including newly created projects when `DF_APPROVAL_PROJECTS='*'`. Each project keeps its own database. A same-origin token binds a pending request to its full contents and monitor instance. One transaction resolves it and writes lane and lead notices. The supervisor verifies the receipt before normal job admission. |
 | [Work queue adapter](dark_factory/work_queue.py) | Reserve a request ID for a pinned phase, query the priority work queue shipped in `queue/`, and retain logs or media. Repeating a matching request retrieves the existing job. |
 
 ## What ships beside the package

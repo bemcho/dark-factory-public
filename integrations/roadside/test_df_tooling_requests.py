@@ -45,7 +45,7 @@ class ToolingRequestTests(unittest.TestCase):
         self.assertEqual(notice["sender"], "agent3")
 
     def test_request_persists_and_notifies_maintenance(self):
-        description = "T107 needs a bounded RSS verification step"
+        description = "R107 needs a bounded RSS verification step"
         request = self.cli("agent2", "request", "extend", description, "--blocking")
         self.assertRegex(request["id"], r"^[0-9a-f]{32}$")
         self.assertEqual(request["lane"], "agent2")

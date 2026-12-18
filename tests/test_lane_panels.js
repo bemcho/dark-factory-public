@@ -137,7 +137,7 @@ function open(details) {
   details.listeners.toggle?.();
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
-const sha = "1234567890abcdef1234567890abcdef12345678";
+const sha = "27176b7f262e62e580d657e39f8f7b373392e9c8";
 const binary = {command: "cd '/lane/<game>' && ./game", revision: sha, verified: true, reusable: true};
 const lane = (agent, data = {}) => ({branch: "integration-agent" + agent, label: "Agent " + agent,
   build: [], playtest: [], waiting: [], runs: [], latest_binary: null, error: null, ...data});
@@ -178,7 +178,7 @@ test("inserts full independent panels after the shared summary, including empty 
   }
   assert.match(first.textContent, /Fix <script> renderingReview · Reviewer · .+ · receipt/);
   assert.match(first.textContent, /1 registered journal is unavailable/);
-  assert.match(first.textContent, /Queue slot c · verify · 1234567890ab · waiting-/);
+  assert.match(first.textContent, /Queue slot c · verify · 27176b7f262e · waiting-/);
   assert.equal(find(first, "span", "waiting-").title, "Job waiting-job");
   assert.match(second.textContent, /No jobs waiting/);
   assert.match(second.textContent, /Queue unavailable <script>/);
@@ -327,14 +327,21 @@ test("each lane opens on Active even when idle and keeps a manual choice during 
   update();
   const runs = shared.nextElementSibling.children[0];
   const active = find(runs, "button", "Active");
-  const allRuns = find(runs, "button", "All");
+  const waiting = find(runs, "button", "Waiting");
   assert.equal(active.attributes["aria-pressed"], "true");
-  assert.equal(allRuns.attributes["aria-pressed"], "false");
+  assert.equal(active.textContent, "Active (0)");
+  assert.equal(waiting.attributes["aria-pressed"], "false");
+  assert.equal(waiting.textContent, "Waiting (1)");
+  assert.match(runs.textContent, /No active runs\. Select Waiting/);
   assert.equal(all(runs, "a").length, 0);
-  allRuns.listeners.click();
+  waiting.listeners.click();
   update();
-  assert.equal(allRuns.attributes["aria-pressed"], "true");
+  assert.equal(waiting.attributes["aria-pressed"], "true");
   assert.equal(all(runs, "a").length, 1);
+  active.listeners.click();
+  render([lane(1)]);
+  assert.match(runs.textContent, /No runs in this category/);
+  assert.doesNotMatch(runs.textContent, /Select Waiting/);
 });
 
 test("keeps a merge visible with its real status when Active changes to Waiting", () => {
@@ -358,7 +365,7 @@ test("keeps a merge visible with its real status when Active changes to Waiting"
   assert.equal(find(runs, "button", "Waiting").textContent, "Waiting (1)");
   assert.equal(delivery.hidden, false);
   assert.ok(runs.children.indexOf(delivery) < runs.children.findIndex(node => node.dataset.category === "active"));
-  assert.match(runs.textContent, /No runs in this category/);
+  assert.match(runs.textContent, /No active runs\. Select Waiting/);
   const [pinned] = all(runs, "a");
   assert.deepEqual(all(delivery, "a"), [pinned]);
   assert.equal(document.activeElement, pinned);

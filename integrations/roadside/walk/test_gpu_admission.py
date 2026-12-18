@@ -54,11 +54,10 @@ elif name == 'nvidia-smi':
         log.write(sample.strip() + '\n')
     print(sample, end='')
 elif name == 'awk':
-    minimum = float(args[args.index('-v') + 1].split('=')[1])
     (root / 'ram-probes').touch()
-    sys.exit(int(float((root / 'ram').read_text()) * 1024 * 1024 < minimum))
+    print(int(float((root / 'ram').read_text()) * 1024 * 1024))
 elif name == 'pgrep':
-    sys.exit(1)
+    sys.exit(int(os.environ.get('FIXTURE_PGREP_STATUS', 1)))
 elif name == 'xdpyinfo':
     sys.exit(0)
 elif name in ('pulseaudio', 'parec', 'pactl'):
@@ -337,6 +336,49 @@ class WalkAdmissionTest(unittest.TestCase):
         self.assertIn("picker failed", stderr)
         self.assertFalse((self.root / "lookup-failed" / "capture-window").exists())
         self.assertFalse((self.root / "lookup-failed" / "quit-args").exists())
+
+    def test_first_walk_recovers_from_low_ram_without_holding_gpu_lock(self):
+        (self.root / "ram").write_text("11.5")
+        proc = self.command_walk("recover", seconds=10)
+        out = self.playtest / "walk-recover"
+        self.wait_for(lambda: (self.root / "ram-probes").exists(), "no RAM measurement")
+        self.wait_for(self.exclusive_available, "RAM wait retained legacy lock")
+        self.assertIsNone(proc.poll())
+        self.assertFalse((out / "started.json").exists())
+        self.assertTrue(list(self.tickets.glob("ticket-*")))
+        ready = self.root / "new-ram"
+        ready.write_text("12")
+        ready.replace(self.root / "ram")
+        self.wait_for(lambda: (out / "window").exists(), "walk did not start at 12 GiB", 6)
+        (out / "finish").touch()
+        _, err = proc.communicate(timeout=8)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn("11.50 GiB available", err)
+        self.assertIn("12 GiB required", err)
+
+    def test_serial_low_ram_reports_measurement_and_expires_at_original_deadline(self):
+        (self.root / "ram").write_text("9")
+        proc = self.launch("low-ram", parallel=False, seconds=2)
+        _, err = proc.communicate(timeout=6)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(err.count("9.00 GiB available"), 1, err)
+        self.assertIn("timed out waiting for the GPU slot", err)
+        self.assertNotIn("another game", err)
+        self.assertFalse(self.started("low-ram"))
+        self.assertTrue(self.exclusive_available())
+        self.assertFalse(list(self.tickets.glob("ticket-*")))
+
+    def test_first_walk_distinguishes_unmanaged_game_and_process_probe_failure(self):
+        for status, reason in (("0", "unmanaged roadside-picnic"), ("2", "pgrep exited 2")):
+            with self.subTest(status=status):
+                self.env["FIXTURE_PGREP_STATUS"] = status
+                proc = self.launch("busy-" + status, seconds=20)
+                _, err = proc.communicate(timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(reason, err)
+                self.assertNotIn("GiB", err)
+                self.assertFalse(self.started("busy-" + status))
+                self.assertTrue(self.exclusive_available())
 
     def test_first_shared_walk_waits_for_foreign_vram_and_times_out(self):
         # 14 GiB free, with 5 GiB needed for the walk and its VRAM margin.
@@ -864,6 +906,7 @@ class TelemetryTest(unittest.TestCase):
                 with patch.object(budgets, "_ram_capacity", return_value=64):
                     budgets.reserve("remote", root, {"ram_gb": 1})
             with patch.object(gpu_admission, "check_single_walk", side_effect=publish), \
+                    patch.object(gpu_admission, "ram_blocker", return_value=None), \
                     patch.object(gpu_admission, "pause", side_effect=TimeoutError):
                 with self.assertRaises(TimeoutError):
                     gpu_admission.admit(lambda: 1, lock.fileno(), [], 1536, None)
@@ -877,29 +920,36 @@ class TelemetryTest(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 gpu_admission.admit(lambda: 1, lock.fileno(), [], 1536, None)
 
-
     def test_parallel_reservations_preserve_measured_vram_and_ram_floor(self):
         floor = gpu_admission.MIN_COMMAND_WALK_VRAM_MIB
         sample = (25, 3584, 6144)  # 2560 MiB measured plus 1024 MiB margin.
-        blocker = gpu_admission.reservation_blocker
-        self.assertIn("insufficient VRAM", blocker({"vram_gb": 0.125}, sample, 1, None, floor))
-        with patch.object(gpu_admission, "enough_ram", return_value=False) as ram:
-            self.assertIn("insufficient RAM", blocker({"ram_gb": 0.5}, sample, 1, None, floor))
-            ram.assert_called_once_with(16.5, None)
-        self.assertIsNone(blocker({"cpu": 2, "disk_gb": 10}, None, 0, None, floor))
+        blocker = gpu_admission.gpu_reservation_blocker
+        self.assertIn("insufficient VRAM", blocker({"vram_gb": 0.125}, sample, 1, floor))
+        self.assertIsNone(blocker({"cpu": 2, "disk_gb": 10}, None, 0, floor))
+        result = subprocess.CompletedProcess([], 0, str(16 * 1024 * 1024))
+        with patch.object(gpu_admission, "probe", return_value=result):
+            self.assertIn("16.5 GiB required including 0.5 GiB reserved",
+                          gpu_admission.ram_blocker(1, 0.5, None))
+            self.assertIsNone(gpu_admission.ram_blocker(1, 0, None))
+
+    def test_bad_ram_probe_fails_closed(self):
+        for status, value in ((1, "99999999"), (0, ""), (0, "unknown"), (0, "-1")):
+            result = subprocess.CompletedProcess([], status, value)
+            with self.subTest(value=value), patch.object(gpu_admission, "probe", return_value=result):
+                with self.assertRaisesRegex(ValueError, "cannot measure MemAvailable"):
+                    gpu_admission.ram_blocker(0, 0, None)
 
     def test_command_headroom_uses_measured_vram_above_the_floor(self):
         command = gpu_admission.MIN_COMMAND_WALK_VRAM_MIB
         roadside = gpu_admission.MIN_WALK_VRAM_MIB
-        with patch.object(gpu_admission, "enough_ram", return_value=True):
-            self.assertTrue(gpu_admission.has_headroom((25, 5018, 6144), 1, None, command))
-            self.assertFalse(gpu_admission.has_headroom((25, 5018, 6144), 1, None, roadside))
-            self.assertTrue(gpu_admission.has_headroom((89, 3584, 6144), 1, None, command))
-            self.assertFalse(gpu_admission.has_headroom((90, 5018, 6144), 1, None, command))
-            self.assertFalse(gpu_admission.has_headroom((25, 3583, 6144), 1, None, command))
-            self.assertFalse(gpu_admission.has_headroom((25, 2400, 6144), 2, None, command))
-            self.assertTrue(gpu_admission.has_headroom((25, 2560, 4096), 2, None, command))
-            self.assertFalse(gpu_admission.has_headroom((25, 2559, 4096), 2, None, command))
+        self.assertTrue(gpu_admission.has_gpu_headroom((25, 5018, 6144), 1, command))
+        self.assertFalse(gpu_admission.has_gpu_headroom((25, 5018, 6144), 1, roadside))
+        self.assertTrue(gpu_admission.has_gpu_headroom((89, 3584, 6144), 1, command))
+        self.assertFalse(gpu_admission.has_gpu_headroom((90, 5018, 6144), 1, command))
+        self.assertFalse(gpu_admission.has_gpu_headroom((25, 3583, 6144), 1, command))
+        self.assertFalse(gpu_admission.has_gpu_headroom((25, 2400, 6144), 2, command))
+        self.assertTrue(gpu_admission.has_gpu_headroom((25, 2560, 4096), 2, command))
+        self.assertFalse(gpu_admission.has_gpu_headroom((25, 2559, 4096), 2, command))
 
     def test_only_one_complete_numeric_device_is_accepted(self):
         for data in ("", "15, 4000, 8000\n25, 6000, 10000\n", "N/A, 4000, 8000\n",

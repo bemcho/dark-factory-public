@@ -11,6 +11,27 @@ from dark_factory.monitor import FLOW_JSON_LIMIT, flow_snapshot
 
 
 class FlowSnapshotTests(unittest.TestCase):
+    def test_pending_schedule_is_separate_from_assigned_work_and_private_notes(self):
+        from dark_factory import channel, clearances
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, XDG_STATE_HOME=home):
+            (Path(home) / "dark-factory").mkdir(mode=0o700)
+            for name in ("sample-agent3", "sample-agent4"):
+                lane = Path(home) / "dark-factory/flows" / name
+                lane.mkdir(parents=True)
+                (lane / "state.json").write_text(json.dumps(dict(group=name, jobs={})))
+                beat = dict(event="heartbeat", group=name, timestamp=int(time.time()), manifest_job_ids=[])
+                (lane / "heartbeat.json").write_text(json.dumps(beat))
+            row = clearances.issue("sample", channel.PROJECT_OWNER, "agent4", "tide", "slot", "private scope")
+            other, target = flow_snapshot()
+            self.assertEqual(other["pending_clearances"], [])
+            self.assertEqual(target["assignments"], [])
+            self.assertEqual(target["pending_clearances"], [{"job": "tide", "acknowledged": False}])
+            self.assertNotIn("private scope", json.dumps(target))
+            channel.ack("sample", "agent4", row["id"])
+            self.assertTrue(flow_snapshot()[1]["pending_clearances"][0]["acknowledged"])
+            clearances.finish("sample", row["id"], "withdrawn", actor=channel.PROJECT_OWNER)
+            self.assertFalse(flow_snapshot()[1]["pending_clearances"])
+
     def test_large_lane_only_attributes_fresh_manifest_jobs(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, XDG_STATE_HOME=home):
             lane = Path(home) / "dark-factory/flows/sample-agent1"
@@ -44,6 +65,18 @@ class FlowSnapshotTests(unittest.TestCase):
             with state.open("ab") as stream:
                 stream.truncate(17 * FLOW_JSON_LIMIT)
             self.assertEqual(flow_snapshot()[0]["state_unavailable"], True)
+
+    def test_attempt_limit_reports_next_action_without_review_text(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, XDG_STATE_HOME=home):
+            lane = Path(home) / "dark-factory/flows/sample"
+            lane.mkdir(parents=True)
+            record = dict(phase="blocked", attempt=3, revision="a" * 40, feedback="private",
+                          reason="review requested repair; retry limit reached")
+            (lane / "state.json").write_text(json.dumps(dict(jobs={"job": record})))
+            job, = flow_snapshot()[0]["jobs"]
+            self.assertIn("successor", job["wait_reason"])
+            self.assertIn("3", job["wait_reason"])
+            self.assertNotIn("private", json.dumps(job))
 
     def test_hold_details_and_age(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, XDG_STATE_HOME=home):

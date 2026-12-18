@@ -9,6 +9,7 @@ import math
 import os
 import shutil
 import subprocess
+from typing import NamedTuple
 
 from df_stage import _git, integration_head, repairable_failure
 from dark_factory.promotion import GIT_OBJECT_ID, _git_layout
@@ -18,6 +19,24 @@ TERMINAL_PHASES = {"blocked", "failed", "verified", "done", "complete"}
 WORKER_DISPATCH = {"ready", "repair"}
 GPU_RESOURCES = ("vram_gb", "gpu_percent")
 NUMERIC_RESOURCES = ("cpu", "ram_gb", "disk_gb", *GPU_RESOURCES)
+UNFINISHED_GIT_MARKERS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
+                          "sequencer", "BISECT_LOG", "index.lock", "HEAD.lock")
+
+
+class ScopeDeclaration(NamedTuple):
+    """The files a standalone run says its open attempt writes. `paths` is None when it says nothing."""
+    folder: Path
+    checkout: Path
+    branch: str
+    target: str
+    paths: list | None
+
+
+class JournalWriter(NamedTuple):
+    """An open writer in a run journal. `declaration` is None unless its attempt declared a write scope."""
+    task: str
+    checkout: Path
+    declaration: ScopeDeclaration | None = None
 
 
 class LineCapacityWait(str):
@@ -238,8 +257,8 @@ def _failed_batch_members(manifest, state, owner, repair):
     from df_recovery import failed_stage_receipt, validate_batch
 
     ident = lead.get("job_id")
-    validate_batch(manifest, state, batch, Path(manifest["integration"]), owner, ident)
-    failed_stage_receipt(manifest, state, owner, ident)
+    receipt = failed_stage_receipt(manifest, state, owner, ident, allow_cancelled=True)
+    validate_batch(manifest, state, batch, Path(manifest["integration"]), owner, ident, receipt["state"])
     return members
 
 
@@ -293,6 +312,52 @@ def _verifying_deltas(state, repository, requester):
         return {}
 
 
+def _read_git(checkout, *args):
+    result = _git(checkout, "--no-optional-locks", "--no-replace-objects", *args)
+    if result.stderr:
+        raise RuntimeError(result.stderr)
+    return result.stdout
+
+
+def _settled_head(checkout, repository):
+    """Return HEAD of a checkout of this repository, provided Git can report every change in it."""
+    layout = _read_git(checkout, "rev-parse", "--path-format=absolute", "--show-toplevel",
+                       "--absolute-git-dir", "--git-common-dir", "HEAD").splitlines()
+    if len(layout) != 4 or layout[0] != str(checkout) or layout[2] != repository:
+        raise ValueError("checkout is not a worktree root of this repository")
+    if any((Path(layout[1]) / marker).exists() for marker in UNFINISHED_GIT_MARKERS):
+        raise ValueError("checkout has an unfinished Git operation")
+    tracked = _read_git(checkout, "ls-files", "-v", "-z").split("\0")
+    if any(entry.startswith("S ") or entry[:1].islower() for entry in tracked):
+        raise ValueError("checkout hides changes from Git")
+    return layout[3]
+
+
+def _branch_head(checkout, branch):
+    return _read_git(checkout, "show-ref", "--verify", "--hash", f"refs/heads/{branch}").strip()
+
+
+def _sole_merge_base(checkout, target, revision):
+    base = _read_git(checkout, "merge-base", "--all", target, revision).strip()
+    if not GIT_OBJECT_ID.fullmatch(base):
+        raise ValueError("no single merge base with the target branch")
+    return base
+
+
+def _changed_files(checkout, *revisions):
+    return _read_git(checkout, "diff", "--name-only", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+                     "-z", *revisions, "--").split("\0")
+
+
+def _first_outside(paths, files):
+    """Return the first file that no declared path covers, or an empty string."""
+    for file in filter(None, files):
+        change = PurePosixPath(file)
+        if not any(path == change or path in change.parents for path in paths):
+            return file
+    return ""
+
+
 def _reviewed_lease_scope(job, lease, record, target, repository, busy_checkouts, *, delta=None, head=None):
     """Use a reviewed job's persisted reservation only when its files prove it."""
     if delta:
@@ -323,47 +388,63 @@ def _reviewed_lease_scope(job, lease, record, target, repository, busy_checkouts
                 or any(_overlap(path, checkout) for path in busy_checkouts)):
             return None
 
-        def read_git(*args):
-            result = _git(checkout, "--no-optional-locks", "--no-replace-objects", *args)
-            if result.stderr:
-                raise RuntimeError(result.stderr)
-            return result.stdout
-
         revision = record["reviewed_revision"] if delta else record["revision"]
-        layout = read_git("rev-parse", "--path-format=absolute", "--show-toplevel",
-                          "--absolute-git-dir", "--git-common-dir", "HEAD").splitlines()
-        if len(layout) != 4 or layout[0] != str(checkout) or layout[2:] != [repository, revision]:
+        if _settled_head(checkout, repository) != revision:
             return None
-        markers = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
-                   "sequencer", "BISECT_LOG", "index.lock", "HEAD.lock")
-        if any((Path(layout[1]) / marker).exists() for marker in markers):
+        if _read_git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
             return None
-        if read_git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
+        pin = _branch_head(checkout, target)
+        if delta and pin != head:
             return None
-        tracked = read_git("ls-files", "-v", "-z").split("\0")
-        if any(entry.startswith("S ") or entry[:1].islower() for entry in tracked):
-            return None
-        pin = read_git("show-ref", "--verify", "--hash", f"refs/heads/{target}").strip()
-        if not GIT_OBJECT_ID.fullmatch(pin) or (delta and pin != head):
-            return None
-        merge_base = read_git("merge-base", "--all", delta[0] if delta else pin, revision).strip()
-        if not GIT_OBJECT_ID.fullmatch(merge_base):
-            return None
+        merge_base = _sole_merge_base(checkout, delta[0] if delta else pin, revision)
         # Once merged, the target already contains the candidate. Compare with
         # its pre-merge base and include any changes introduced by the merge.
         comparisons = [(merge_base, revision)]
         if delta:
             comparisons.append(delta)
-        for start, end in comparisons:
-            changed = read_git("diff", "--name-only", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
-                               "-z", start, end, "--").split("\0")
-            for value in filter(None, changed):
-                change = PurePosixPath(value)
-                if not any(path == change or path in change.parents for path in reserved):
-                    return None
+        if any(_first_outside(reserved, _changed_files(checkout, *pair)) for pair in comparisons):
+            return None
     except (KeyError, OSError, RuntimeError, ValueError):
         return None
     return reserved
+
+
+def proven_scope(declaration, repository):
+    """Return the declared paths once Git shows that the run changed nothing else. Raise otherwise."""
+    paths = write_scope({"write_scope": declaration.paths})
+    checkout = declaration.checkout
+    if checkout.resolve(strict=True) != checkout:
+        raise ValueError("claimed checkout was replaced by a link")
+    head = _settled_head(checkout, repository)
+    if _read_git(checkout, "rev-parse", "--symbolic-full-name", "HEAD").strip() != f"refs/heads/{declaration.branch}":
+        raise ValueError("checkout is not on its claimed branch")
+    base = _sole_merge_base(checkout, _branch_head(checkout, declaration.target), head)
+    # Compare each state with the base. A staged change can be undone in the worktree and the reverse.
+    for files in (_changed_files(checkout, base, head), _changed_files(checkout, "--cached", base),
+                  _changed_files(checkout, base),
+                  _read_git(checkout, "ls-files", "--others", "--exclude-standard", "-z").split("\0")):
+        if outside := _first_outside(paths, files):
+            raise ValueError(f"{outside} lies outside the declared scope")
+    return paths
+
+
+def _standalone_wait(scope, repository, writer):
+    """Compare a job with one standalone writer. Only a proven declaration counts as its scope."""
+    task, checkout, declaration = writer
+    if scope is None and declaration is None:
+        return ""
+    other_repo = scope_repository(checkout)
+    declared, doubt = None, ""
+    if declaration and repository and other_repo == repository:
+        try:
+            if declaration.checkout != checkout:
+                raise ValueError(f"the declaration covers {declaration.checkout}")
+            declared = proven_scope(declaration, repository)
+        except (OSError, RuntimeError, ValueError) as error:
+            reason = "".join(char if char.isprintable() else " " for char in str(error))
+            doubt = f" (declaration not proven: {' '.join(reason.split())})"
+    wait = _scope_wait(scope, repository, declared, other_repo, f"{task} in {checkout}")
+    return wait and wait + doubt
 
 
 def _reviewed_backlog_allowance(manifest, state, line, entries, occupied_workspaces):
@@ -516,8 +597,7 @@ def _waits(manifest, job, state, capacities, peers, occupied_workspaces, journal
             yield "waiting for Git repository identity of declared write scope", ""
             return
     if scope:
-        journal_writers = tuple(journal_writers)
-        busy_checkouts = {Path(checkout) for _, checkout in journal_writers}
+        busy_checkouts = {writer.checkout for writer in journal_writers}
         busy_checkouts.update(occupied_workspaces)
         busy_checkouts.update(Path(cwd) for _, _, _, record in leases
                               if _worker_lease(record) and (cwd := _record_checkout(record)))
@@ -575,13 +655,13 @@ def _waits(manifest, job, state, capacities, peers, occupied_workspaces, journal
             yield str(line_wait) or f"waiting for lane {lane} lease held by {owner}", ""
     for wait in undeclared_scope_waits:
         yield wait, wait
-    if scope:
+    if scope != []:
         represented = {(record.get("run_name"), _record_checkout(record))
                        for _, _, _, record in leases}
-        for task, checkout in journal_writers:
-            if (task, str(checkout)) not in represented:
-                wait = _scope_wait(scope, repository, None, scope_repository(checkout), f"{task} in {checkout}")
-                if wait:
-                    yield wait, wait
+        for writer in journal_writers:
+            if (writer.task, str(writer.checkout)) in represented:
+                continue
+            if wait := _standalone_wait(scope, repository, writer):
+                yield wait, wait
     if line_wait:
         yield line_wait, ""

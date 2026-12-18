@@ -57,6 +57,195 @@ The flow heartbeat includes the unread count only when it is positive and
 the store is readable. Messages never grant approvals, change scheduling or
 mutate task state.
 
+## Report work outside runs
+
+Use **Agent assignments** to see who is working on a standalone task.
+A supervisor or the person doing the work can post a short update. Agree
+on one reporter and reuse the same owner and task identifiers on each update.
+
+```sh
+channel=integrations/roadside/df-channel
+"$channel" --project demo --lane lead activity --owner artist --task preview --status planned "Waiting for the source images"
+"$channel" --project demo --lane lead activity --owner artist --task preview --status working --ttl-minutes 30 "Rendering the approved preview"
+"$channel" --project demo --lane lead activity-clear --owner artist --task preview
+```
+
+The monitor discovers reports across local projects on each refresh.
+An owner such as `agent3` appears on the matching project’s Agent 3 card.
+A specialist without a controller gets a separate card. **Reported activity**
+shows the reporting lane, update time and expiry. **Active** counts registered
+runs independently. DF does not infer a start from a message or backlog entry.
+
+Choose `planned`, `working`, `waiting`, `blocked` or `done`. Use one printable
+line of up to 4,096 UTF-8 bytes visible to local dashboard readers. Leave
+out credentials and personal information. Owner and task follow the project
+identifier format. Reports expire after 60 minutes by default, configurable
+from 1 to 480 minutes. Repeating the project, lane, owner and task replaces
+that report and resets expiry. Clear the same key when a task is withdrawn
+or admitted to a run. Other reporters’ entries stay separate. As with channel
+messages, the local caller supplies the lane identity.
+
+Reports create no inbox messages, heartbeats, approvals, leases or jobs.
+They appear in the `activity` array alongside `flows` at `/api/flows`.
+
+## Answer agent questions
+
+When a lane needs a fact or preference from the owner, check existing
+questions and ask once. The trusted local dashboard uses the same enabled
+projects as [scope approvals](#request-owner-approval). It shows a chat
+bubble with the pending count. Reply there or use the same project and ID
+in the CLI.
+
+```sh
+channel=integrations/roadside/df-channel
+"$channel" --project demo --lane agent4 questions --all
+id=$("$channel" --project demo --lane agent4 ask --key theme-v1 "Which theme should the preview use?")
+"$channel" --project demo --lane owner questions
+"$channel" --project demo --lane owner answer "$id" "Use the dark theme."
+"$channel" --project demo --lane agent4 questions --id "$id"
+```
+
+For fixed answers, supply at least two distinct, trimmed, single-line
+`--option` labels. The dashboard shows radio buttons by default. Add
+`--multiple` for checkboxes. Number options from 1 in the order supplied.
+Use `--recommend N` to highlight the agent's preference. Recommendations
+start unchecked. For multiple choices, repeat `--recommend` or `--pick`
+as needed. The encoded choice definition can use up to 2,000 UTF-8 bytes.
+
+```sh
+id=$("$channel" --project demo --lane agent4 ask --key themes-v2 --multiple \
+  --option Light --option Dark --option Sepia --recommend 1 --recommend 2 \
+  "Which themes should the preview include?")
+"$channel" --project demo --lane owner answer "$id" --pick 1 --pick 3
+```
+
+The browser and CLI both validate selections against the stored options.
+The receipt and notice contain the selected labels, one per line. A new
+set of options, selection mode or recommendation requires a fresh key.
+
+A matching retry with the same sender and key returns the existing ID,
+including after closure. Use a fresh key for a new question. Questions and
+answers accept up to 2,000 UTF-8 bytes of printable text including newlines.
+Keep secrets out. The owner, requester or project lead can withdraw an
+obsolete prompt with `question-withdraw ID "reason"`.
+
+For a direct reply in a CLI conversation, the requester or lead records
+the owner's exact answer with `answer ID "reply"` under their own lane.
+DF does not inspect terminal sessions. The first reply closes the question
+and sends one `df-questions` message to the requester in the same transaction.
+After a race, read `questions --id ID` to see the winning reply in `note`
+and its `source`. Lane names are caller-supplied. Replies convey information
+only and never authorize work, clear holds or replace permission prompts.
+
+### Mirror native Claude questions
+
+Prefer `ask` once and continue independent work. Avoid duplicating an existing
+DF question in a native prompt. For lanes that may use Claude's
+`AskUserQuestion`, run one fallback watcher alongside the relay for the
+authorized session. Use the same project, lane and state directory.
+
+```sh
+"$channel" --project "$project" --lane "$lane" question-watch \
+  --claude-transcript /absolute/session-id.jsonl
+```
+
+On first binding the watcher starts at the end of the session file. It
+remembers that boundary in the project channel for restarts. It checks
+the session ID against the filename and ignores sidechains, ordinary chat
+and unrelated tool output. Use a separate binding for each new session.
+Stop the old watcher on retirement. File replacement or truncation stops
+the watcher so a different session cannot silently take its place.
+
+New structured questions use the same local inbox, choice limits and
+notifications as `ask`. A trailing ` (Recommended)` on a label sets the
+recommendation. Only a matching tool result can settle that mirror.
+Cancelled prompts and replies outside the listed choices withdraw the
+popup without storing free-form CLI answers. The first DF reply stands.
+A dashboard reply sends a lane notice. It cannot dismiss the native
+dialog. If that dialog blocks the lane, cancel it and read the DF answer
+with `questions --id ID`. Keep private details out of questions and choices.
+The watcher has no access to permission decisions through this interface.
+
+## Request owner approval
+
+Use `DF_APPROVAL_PROJECTS='*'` on a trusted local monitor for automatic
+discovery of every current and future channel. A comma-separated list of
+project IDs restricts the inbox. Decisions stay within the named project.
+A lane asks for one explicit job scope. The project lead or maintenance
+can add `--for-lane agent4` when filing on its behalf.
+
+```sh
+channel=integrations/roadside/df-channel
+"$channel" --project demo --lane agent4 approvals --all
+id=$("$channel" --project demo --lane agent4 request-approval \
+  --job label-fix --key label-fix-v1 --revision "$full_commit" --path src/hud.rs \
+  "Repair displaced labels and add a regression. Keep the original hold and run checks and review.")
+"$channel" --project demo --lane agent4 approvals --id "$id"
+```
+
+Repeat `--path` for each repository-relative file. The sorted, deduplicated
+JSON path list can use up to 16,384 UTF-8 bytes. Long decision notices show
+the file count. The dashboard and receipt always retain every path.
+Use a full commit SHA,
+a stable key and printable scope text up to 1,500 UTF-8 bytes. Exclude secrets.
+Identical retries return the existing request, including its decision. Only
+one pending request per job is allowed. When the pin or scope changes, the
+requester, affected lane or lead can run `approval-withdraw ID "reason"`
+for a pending request. Use a fresh key for a revised request.
+
+Only the owner decides from **Approvals**. The project channel receives a
+notice for the lane and DF-orc-1 on approval or decline. Each must verify
+the original receipt with `approvals --id ID`. Match the project, lane, job,
+revision, scope and file list before recording an approved decision once in
+the supervisor workflow. A pending, withdrawn or declined request grants
+nothing. Confirm leases, ownership and clearance again before starting.
+Messages, notes and acknowledgements cannot expand scope, start work,
+override guard prompts or authorize delivery.
+
+## Follow up on a failed stage
+
+Send a direct message from the coordinating DF-orc session to the affected
+lane. Include the full failed queue receipt or the current delivered
+escalation ID. The project supervisor checks the latest matching message
+after ten minutes without a stage or repair transition. An explicit
+acknowledgement or a settled relay cursor covering that message triggers
+one reminder to DF-orc-1. A cursor alone cannot confirm the message was
+read. Credit waits defer reminders. No hook is replayed and the message
+cannot grant a retry. Check the controller journal for the next attempt.
+
+## Track a scheduling clearance
+
+When a slot opens, the project lead can name the receiving lane and the
+exact job expected to start. Reuse the same key and note to retry delivery.
+Use a new key for a later slot. One lane and job can have only one pending
+clearance at a time.
+
+```sh
+channel=integrations/roadside/df-channel
+"$channel" --project demo --lane DF-orc-1 clearance --to agent4 --job tide-fall-step-hashes --key slot-17 "The shared file is available. Recheck the approved scope."
+"$channel" --project demo --lane agent4 clearances --all
+```
+
+The clearance ID is the original message ID. Acknowledge it as usual.
+`clearances` lists pending records as JSON. With `--all` it also shows
+`started` and `closed` records. Assignments shows the job and acknowledgement
+separately from current tasks. The project supervisor confirms a start
+from the fresh manifest, job state and a matching worker process launched
+after the notice. Reviewer activity and acknowledgement leave it pending.
+
+After ten minutes without confirmation the supervisor reminds the lane once.
+Ten minutes after that reminder it escalates once to DF-orc-1 if still pending.
+This requires a supervised lane with a listener and fresh heartbeat. Credit
+waits defer notifications. If the job cannot start or the slot is withdrawn,
+the recipient or lead can close it and notify the other participant.
+
+```sh
+"$channel" --project demo --lane agent4 clearance-close "$id" "Waiting for agent2 to release the file. Revisit after its merge."
+```
+
+These notices grant no approval and change no leases, holds or retry counts.
+Ordinary `send` messages have no scheduling record.
+
 ## Event-driven delivery on Linux
 
 For a single blocking read, use `inbox --wait --json`. It returns immediately
@@ -160,7 +349,7 @@ secrets, raw logs, and executable instructions.
 
 ```sh
 integrations/roadside/df-channel --project demogame --lane agent2 requests
-integrations/roadside/df-channel --project demogame --lane agent2 request test --blocking --key T107-smoke "T107 needs a bounded feed smoke check. Verify the pinned parser against the retained responses."
+integrations/roadside/df-channel --project demogame --lane agent2 request test --blocking --key R107-smoke "R107 needs a bounded feed smoke check. Verify the pinned parser against the retained responses."
 ```
 
 Choose `fix`, `test`, `extend`, or `investigate`. The ID is also the first

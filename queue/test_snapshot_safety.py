@@ -369,7 +369,7 @@ class SnapshotSafetyTest(unittest.TestCase):
 
     def test_walker_passes_the_lane_lock_to_the_game_only(self):
         self.script(self.bin / "pgrep", "exit 1")
-        self.script(self.bin / "awk", "exit 0")
+        self.script(self.bin / "awk", "echo 67108864")
         self.script(self.bin / "capture.sh", "exit 0")
         (self.bin / "xinput.py").touch()
         probe = ('if [ "/proc/$$/fd/$PWQ_LANE_FD" -ef "$LANE_PATH" ]; then\n'

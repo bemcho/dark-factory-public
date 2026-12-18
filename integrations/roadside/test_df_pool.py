@@ -297,7 +297,7 @@ class DfPoolTests(unittest.TestCase):
                 GROUP_RUNS.__globals__, read_run=read):
             runs = list(GROUP_RUNS(RunRegistry(self.root / "registry"), self.docs, "test"))
         wait.assert_called_once()
-        self.assertEqual(runs, [dict(state, handoffs=path.parent / "handoffs")])
+        self.assertEqual(runs, [dict(state, path=path, handoffs=path.parent / "handoffs")])
 
     def test_invalid_batch_and_unreadable_run_fail_closed(self):
         first = self.job("first")
@@ -344,6 +344,47 @@ class DfPoolTests(unittest.TestCase):
 
         self.assertEqual(len(runs), 1)
         self.assertEqual(set(runs[0]["tasks"]), {"roadside-legacy"})
+
+    def test_registered_self_link_counts_once_and_preserves_checkout_guard(self):
+        import df_flow as flow
+        from dark_factory.registry import RunRegistry
+        from dark_factory.state import RunStore
+
+        registry = RunRegistry(self.root / "registry")
+        folder = self.docs / "legacy-factory"
+        checkout = self.trees / "busy"
+        store = RunStore(folder)
+        store.append({"type": "init", "project": {
+            "id": "legacy", "name": "Legacy", "outcome": "Fixture", "revision": "1",
+            "inputs": {}, "scope": "local", "approval_policy": "explicit", "budget": {},
+            "tasks": [{"id": "peer", "depends_on": [], "checks": ["test"],
+                       "workspace": str(checkout), "artifacts": ["file"],
+                       "delivery": {"adapter": "files", "source": str(self.root / "source"),
+                                    "destination": str(self.root / "destination"), "expected_base": None}}],
+        }})
+        store.append({"type": "claim", "worker": "writer", "task_id": "peer", "attempt_id": "peer-1"})
+        alias = folder / "run"
+        alias.symlink_to(".")
+        with self.assertRaisesRegex(ValueError, "cannot determine pool occupancy"):
+            list(GROUP_RUNS(registry, self.docs, None))
+        registry.register(folder)
+        for group in (None, "legacy"):
+            runs = list(GROUP_RUNS(registry, self.docs, group))
+            self.assertEqual([OCCUPIED_SLOTS(run) for run in runs], [(0, 1)])
+            self.assertEqual(runs[0]["handoffs"], folder / "handoffs")
+        self.assertEqual(list(GROUP_RUNS(registry, self.docs, "other")), [])
+        self.assertEqual(flow.active_checkout_run(registry, self.docs, checkout), "peer")
+        self.assertIsNone(flow.active_checkout_run(registry, self.docs, self.trees / "free"))
+
+        alias.unlink()
+        alias.symlink_to(folder)
+        with self.assertRaisesRegex(ValueError, "cannot determine pool occupancy"):
+            list(GROUP_RUNS(registry, self.docs, None))
+        alias.unlink()
+        alias.symlink_to(".")
+        (folder / "events.json").unlink()
+        with self.assertRaisesRegex(ValueError, "cannot determine pool occupancy"):
+            list(GROUP_RUNS(registry, self.docs, None))
 
     def test_malformed_registry_record_fails_closed(self):
         from dark_factory.registry import RunRegistry

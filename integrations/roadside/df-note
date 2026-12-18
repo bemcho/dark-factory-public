@@ -3,6 +3,7 @@
 
     df-note NAME MESSAGE [--attempt N] [--pid N --runtime R] [--backfill]
             [--verdict V [--candidate-identity COMMIT] [--kind TAG]]
+            [--write-scope PATH ... [--apply]]
 
 NAME is the task id df-stream gave the run (branch, worktree directory and run folder
 suffix). The event is a `progress` on attempt `NAME-attempt-N` (default 1), saved as the
@@ -17,6 +18,10 @@ A review round naming a commit that was never submitted as a `candidate` rates o
 sub-task of the delivery unit (bound to the nearest preceding worker launch of the attempt);
 `--kind` tags the round for per-kind ratings. `--backfill` marks a note written after the
 fact: it does not make the history opaque, but its round is never rated.
+
+`--write-scope` (repeatable) declares the repository-relative files the open attempt writes, so
+flow jobs on other files can start. It checks them against the scheduler's leases and the other
+declared runs and prints a preview. `--apply` records the declaration. The newest one counts.
 """
 import argparse
 import os
@@ -75,6 +80,20 @@ def note_folder(name):
              "Confirm the run has started or set DF_DOCS to the intended project's reviews directory.")
 
 
+def declare_write_scope(folder, a, event):
+    import df_write_scope  # Selects the checkout that `dark_factory` comes from.
+    from dark_factory.registry import RunRegistry
+
+    try:
+        writer = df_write_scope.open_writer(folder, a.name, event["attempt_id"], a.write_scope)
+        if a.apply:
+            df_write_scope.declare(RunRegistry(), writer, event)
+        else:
+            df_write_scope.preview(RunRegistry(), writer)
+    except (OSError, ValueError, RuntimeError) as error:
+        sys.exit(f"df-note: {error}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  epilog="Run df-note before df-close. Accepted and delivered tasks refuse progress notes.")
@@ -92,9 +111,16 @@ def main():
     ap.add_argument("--candidate-identity")
     ap.add_argument("--kind", help="task tag this review round counts under (with --verdict)")
     ap.add_argument("--backfill", action="store_true", help="the note records earlier work after the fact")
+    ap.add_argument("--write-scope", action="append", metavar="PATH",
+                    help="declare a repository-relative file or directory the open attempt writes (repeatable)")
+    ap.add_argument("--apply", action="store_true", help="record the previewed --write-scope")
     a = ap.parse_args()
     if not a.message.strip():
         ap.error("the message must say something")
+    if a.apply and not a.write_scope:
+        ap.error("--apply requires --write-scope")
+    if a.write_scope and (a.pid or a.verdict):
+        ap.error("record a worker process or a verdict separately from --write-scope")
     event = {"type": "progress", "task_id": a.name,
              "attempt_id": f"{a.name}-attempt-{a.attempt}", "message": a.message.strip()}
     if a.backfill:
@@ -102,6 +128,8 @@ def main():
     if a.pid:
         event["process"] = {"pid": a.pid, **({"runtime": a.runtime} if a.runtime else {})}
     folder = note_folder(a.name)
+    if a.write_scope:
+        return declare_write_scope(folder, a, event)
     if a.verdict:
         event["review_round"] = df.review_round(
             folder, a.name, event["attempt_id"], a.verdict, blocking=a.blocking,

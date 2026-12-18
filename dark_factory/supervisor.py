@@ -10,11 +10,14 @@ import select
 import time
 from uuid import uuid4
 
-from . import channel, channel_relay, credit_wait, merge_queue, tooling_requests, verification_handoff
+from . import channel, channel_relay, clearances, credit_wait, merge_queue, tooling_requests, verification_handoff
 from .__main__ import deliver, read_object
 from .file_events import changes
-from .registry import RunRegistry
-from .work_queue import durable_json
+from .registry import (FLOW_JOB_ID, HEARTBEAT_MAX_AGE, RunRegistry, heartbeat_job_ids, read_run,
+                       retired_flow, retry_guidance)
+from .state import launch_observation
+from .watch import parse_time
+from .work_queue import FLOW_STATE_LIMIT, durable_json, local_json
 
 OWNER = verification_handoff.OWNER
 GRACE = 600
@@ -158,6 +161,135 @@ def remind_holds(project, lane, waits, now, lead_waiting):
                          "Still held after the lane reminder. " + text, once=key)
 
 
+def worker_started(state, job, issued, now):
+    """A reserved run can still fail before spawning a worker."""
+    run, docs = job.get("run_name"), state.get("docs_root")
+    if (not isinstance(run, str) or not FLOW_JOB_ID.fullmatch(run)
+            or not isinstance(docs, str) or not Path(docs).is_absolute()):
+        return False
+    try:
+        folder, = Path(docs).glob(f"????-??-??-{run}-factory")
+        journal = read_run(folder / "run")
+        if journal["project"]["project_group"]["id"] != state["group"]:
+            return False
+        launches = set()
+        for event in journal["events"]:
+            if event.get("type") != "progress" or event.get("task_id") != run:
+                continue
+            launch = launch_observation(event)
+            if launch.get("role") == "worker" and launch["phase"] == "start":
+                if issued < parse_time(event["timestamp"]).timestamp() <= now:
+                    launches.add(launch["id"])
+            process = event.get("process")
+            if (isinstance(process, dict) and process.get("launch_id") in launches
+                    and type(process.get("pid")) is int and process["pid"] > 0):
+                return True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        pass
+    return False
+
+
+def check_clearances(project, folder, notices, now, lead_waiting):
+    """Only a live manifest and matching post-notice execution count as a start."""
+    beat = local_json(folder / "heartbeat.json") or {}
+    stamp = beat.get("timestamp")
+    if (beat.get("group") != folder.name or beat.get("event") != "heartbeat"
+            or type(stamp) is not int or not 0 <= now - stamp <= HEARTBEAT_MAX_AGE):
+        return
+    names = heartbeat_job_ids(beat)
+    if names is None:
+        return
+    state = local_json(folder / "state.json", limit=FLOW_STATE_LIMIT) or {}
+    jobs = state.get("jobs") if state.get("group") == folder.name else None
+    for row in notices:
+        ident, name, lane = row["id"], row["job"], row["lane"]
+        job = jobs.get(name) if isinstance(jobs, dict) else None
+        if (name in names and isinstance(job, dict) and type(job.get("attempt")) is int
+                and job["attempt"] > 0 and job.get("run_name") and not job.get("uncertain_dispatch")
+                and type(job.get("updated")) is int and row["created"] <= job["updated"] <= now
+                and job.get("phase") in ("working", "check", "checking", "review", "reviewing",
+                                         "repair", "stage", "verify", "verifying", "verified", "blocked")
+                and worker_started(state, job, row["issued"], now)):
+            clearances.finish(project, ident, f"Observed {job['phase']} on attempt {job['attempt']}")
+            continue
+        if now - row["created"] < GRACE:
+            continue
+        key = f"clearance-{ident}"
+        prior = channel.prior_notice(project, OWNER, lane, key)
+        action = (f"{lane}/{name} has no confirmed start after scheduling clearance {ident}. "
+                  "Check the live scope and file leases. Preserve holds and retry limits. "
+                  f"If blocked, report the owner and wake condition with clearance-close {ident} REASON.")
+        if not prior:
+            channel.send(project, OWNER, lane, action, once=key)
+        elif not lead_waiting and now - prior["created"] >= GRACE:
+            if not channel.prior_notice(project, OWNER, channel.PROJECT_OWNER, key):
+                channel.send(project, OWNER, channel.PROJECT_OWNER, action, once=key)
+
+
+def retry_details(folder):
+    beat = local_json(folder / "heartbeat.json") or {}
+    state = local_json(folder / "state.json", limit=FLOW_STATE_LIMIT) or {}
+    if beat.get("group") != folder.name or state.get("group") != folder.name or not isinstance(state.get("jobs"), dict):
+        return ""
+    rows = []
+    for name in sorted(heartbeat_job_ids(beat) or ()):
+        if guidance := retry_guidance(state["jobs"].get(name)):
+            rows.append(f"{name[:128]} • {guidance}")
+    return " ".join(rows[:3]) + (" " if rows else "")
+
+
+def stage_followup(project, lane, folder, receipt, now):
+    """A later lead decision can stall even after the original failure alert was handled."""
+    state = local_json(folder / "state.json", limit=FLOW_STATE_LIMIT) or {}
+    beat = local_json(folder / "heartbeat.json") or {}
+    names = heartbeat_job_ids(beat) or set()
+    jobs, owner = state.get("jobs"), state.get("stage_owner")
+    if (state.get("group") != folder.name or beat.get("group") != folder.name
+            or beat.get("blocked_stage_id") != receipt or not isinstance(jobs, dict)
+            or not isinstance(owner, str) or owner not in names):
+        return None
+    job = jobs.get(owner)
+    if (not isinstance(job, dict) or job.get("phase") != "blocked" or job.get("job_id") != receipt
+            or job.get("uncertain_dispatch") or type(job.get("updated")) is not int):
+        return None
+    since = job["updated"]
+    pins = {receipt}
+    journal = state.get("escalation")
+    if isinstance(journal, dict) and isinstance(journal.get("covered"), dict) and owner in journal["covered"]:
+        request = journal.get("request")
+        if (isinstance(request, dict) and request.get("status") == "delivered"
+                and isinstance(request.get("id"), str) and type(request.get("created")) is int
+                and since <= request["created"] <= now):
+            pins.add(request["id"])
+    retry = ""
+    for name in sorted(names):
+        repair = jobs.get(name)
+        if (not isinstance(repair, dict) or not isinstance(repair.get("spec"), dict)
+                or repair["spec"].get("repair_for") != owner):
+            continue
+        if (repair.get("uncertain_dispatch") or repair.get("in_flight")
+                or type(repair.get("updated")) is not int
+                or repair.get("phase") not in {"blocked", "ready", "verified", "stage"}):
+            return None
+        since = max(since, repair["updated"])
+        if (repair.get("phase") == "blocked" and repair.get("reason") == "worker exited without a new commit"
+                and not repair.get("feedback") and type(repair.get("attempt")) is int):
+            retry = (f"Check retry_workers for {name[:128]} attempt {repair['attempt']}. "
+                     "The controller automatically retries an eligible authorized attempt. ")
+    notice = channel_relay.stage_notice(project, lane, pins, since)
+    if not notice or now - notice["created"] < GRACE:
+        return None
+    key = "stage-notice-" + notice["id"]
+    prior = channel.prior_notice(project, OWNER, channel.PROJECT_OWNER, key)
+    if prior:
+        return prior["id"]
+    status = "acknowledged" if notice["acknowledged"] else "relay cursor advanced without acknowledgement"
+    text = (f"{lane}/{owner[:128]} remains blocked on receipt {receipt} ten minutes after lead notice "
+            f"{notice['id']} ({status}). {retry}Check the required authorization or record the blocker "
+            "and wake condition. Preserve holds, review and retry limits.")
+    return channel.send(project, OWNER, channel.PROJECT_OWNER, text, once=key)["id"]
+
+
 def supervise_lanes(project, lanes, root, state, now):
     """Escalate unchanged lane incidents with durable notification keys."""
     credit_wait.process(project)
@@ -166,19 +298,29 @@ def supervise_lanes(project, lanes, root, state, now):
     available = []
     lane_waits = {}
     pressure = {}
+    pending = {}
+    for notice in clearances.listing(project):
+        pending.setdefault(notice["lane"], []).append(notice)
     lead_waiting = any(row["scope"] == "supervisor" for row in credit_wait.status(project, channel.PROJECT_OWNER))
     if channel_relay.status(project, channel.PROJECT_OWNER)["bound"] and not lead_waiting:
         available.append(channel.PROJECT_OWNER)
     for lane in lanes:
         group = f"{project}-{lane}"
+        folder = root / "flows" / group
+        if (folder / "retired.json").is_file() and retired_flow(
+                folder, local_json(folder / "state.json", limit=FLOW_STATE_LIMIT) or {},
+                local_json(folder / "heartbeat.json")):
+            continue
         waits = {}
-        issue = diagnose(root / "flows" / group / "heartbeat.json", group, now, waits=waits, pressure=pressure)
+        issue = diagnose(folder / "heartbeat.json", group, now, waits=waits, pressure=pressure)
         if any(row["scope"] == "supervisor" for row in credit_wait.status(project, lane)):
             # Reset notices and backup delivery are already durable in credit_wait.
             continue
         if not channel_relay.status(project, lane)["bound"]:
             issue = "disconnected lane listener"
         else:
+            if lane in pending:
+                check_clearances(project, folder, pending[lane], now, lead_waiting)
             lane_waits[lane] = waits
             remind_holds(project, lane, waits, now, lead_waiting)
             if not issue:
@@ -209,6 +351,9 @@ def supervise_lanes(project, lanes, root, state, now):
                                                 once=incident["key"])["id"]
                 durable_json(state, current)
             continue
+        guidance = ""
+        if isinstance(issue, dict) and not stage_id and "followup" not in incident and "backup" not in incident:
+            guidance = retry_details(root / "flows" / f"{project}-{lane}")
         if refill_id or stage_id:
             if lead_waiting:
                 continue
@@ -217,7 +362,7 @@ def supervise_lanes(project, lanes, root, state, now):
                 reason = (f"blocked on verification {stage_id}" if stage_id else
                           f"idle after delivered refill {refill_id}")
                 action = "coordinate the next approved verification step" if stage_id else "add eligible work"
-                text = (f"{urgency}{lane} is {reason}. Check the current heartbeat and "
+                text = (f"{urgency}{lane} is {reason}. {guidance}Check the current heartbeat and "
                         f"manifest. Work with the lane supervisor to {action} or record the "
                         "blocker and wake condition. Keep manifest holds, ownership and approvals intact. "
                         "Acknowledge this notice.")
@@ -230,10 +375,15 @@ def supervise_lanes(project, lanes, root, state, now):
                                                     once=key)["id"]
                     incident["wake_at"] = now
                 durable_json(state, current)
+            elif stage_id and (notice := stage_followup(
+                    project, lane, root / "flows" / f"{project}-{lane}", stage_id, now)):
+                if "followup" not in incident:
+                    incident["followup"] = notice
+                    durable_json(state, current)
             elif "followup" not in incident and now - incident.get("wake_at", incident["since"]) >= GRACE:
                 # Delivery and acknowledgement are not evidence of lane progress.
                 # Never extend the controller wake window or replay its hook.
-                text = (f"{lane} is still idle ten minutes after escalation for {key}. "
+                text = (f"{lane} is still idle ten minutes after escalation for {key}. {guidance}"
                         "Check the actual queue, leases and repair or refill status. "
                         "Coordinate the next authorized action or record the owner and wake condition. "
                         "Preserve holds and approvals.")
@@ -250,7 +400,7 @@ def supervise_lanes(project, lanes, root, state, now):
             if details:
                 label += " • " + " | ".join(details)[:600].replace("\x00", "?")
         if "owner" not in incident:
-            text = (f"{lane} needs attention • {label}. Check the current heartbeat and pinned evidence. "
+            text = (f"{lane} needs attention • {label}. {guidance}Check the current heartbeat and pinned evidence. "
                     "Resume the next approved action or record the blocker and wake condition. "
                     "Keep ownership and approvals intact. Acknowledge this notice.")
             incident["owner"] = channel.send(project, OWNER, lane, text, once=incident["key"])["id"]
@@ -269,7 +419,7 @@ def supervise_lanes(project, lanes, root, state, now):
             continue
         backup = next((other for other in available if other != lane), None)
         if backup:
-            text = (f"{lane} still needs attention • {label}. Coordinate recovery with the owner. "
+            text = (f"{lane} still needs attention • {label}. {guidance}Coordinate recovery with the owner. "
                     "Check current progress and leases first. No transfer or new approval is implied.")
             incident["backup"] = channel.send(project, OWNER, backup, text, once=incident["key"])["id"]
             incident["backup_lane"] = backup

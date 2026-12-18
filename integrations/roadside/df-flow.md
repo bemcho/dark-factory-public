@@ -152,7 +152,9 @@ submitting the next phase.
 
 Optional manifest fields:
 
-- `max_attempts`: worker/review repair limit, from 1 through 3 (default 3).
+- `max_attempts` sets the ordinary worker and review repair limit from 1 through 3 (default 3).
+  See [plan recovery](#recover-within-an-approved-plan) for a job's optional
+  `plan_recovery` and the manifest's `superseded_by` links.
 - `retry_workers`: optional map from a job name to its exact blocked attempt
   below the limit. See [Retry an unchanged worker](#retry-an-unchanged-worker).
 - `rereview_candidates`: optional map from a job name to its blocked attempt
@@ -202,6 +204,18 @@ and names the peer that declared a scope. A concrete path conflict takes
 precedence over a missing scope on either side so the dependency graph
 can identify the file owner. Use `--dry-run` to see additional conflicts.
 An undeclared scope still blocks dispatch after the file owner releases its lease.
+
+A run started by hand can declare its files too, with `df-task --write-scope` at the start or
+`df-note --write-scope` later. A proven declaration is compared like a flow lease. See
+[standalone write scopes](df-flow-admission.md#standalone-write-scopes).
+
+For a standalone native Git claim, a queue result alone leaves writer
+occupancy in place. If the task's base has advanced and a new candidate
+is required, follow the [native handoff procedure](../../skills/dark-factory/SKILL.md#hand-off-a-finished-native-writer-on-an-obsolete-git-base).
+The old candidate can enter review with just its real evidence once the
+writer has stopped. Acceptance still requires all checks. Coordinate the
+next reservation before a rebase reopens the writer on the same attempt.
+
 A job waiting to stage after `review PASS` can use its
 earlier `paths` reservation when compared with a peer flow's scoped job
 or a scoped repair of a pinned failed batch in the same flow. The paths must be
@@ -224,10 +238,10 @@ separate launch directory, DF can recover the repository from the current
 attempt's verified Git delivery receipt and commit at its recorded destination.
 This preserves the original workspace claim and keeps undeclared writers
 blocking in that repository. Missing proof still blocks admission.
-Managed flow workers honor these scheduler leases.
-Manual launches and the finite pool still require coordination before
-starting a new writer. Physical `paths` and explicit shared resource keys
-continue to cover directories and hardware outside the Git write scope.
+Managed flow workers honor these scheduler leases, and `df-task` refuses a
+start that conflicts with one. Claims recorded without `df-task` and a
+rebase that reopens a writer still require coordination. Physical `paths`
+and explicit shared resource keys continue to cover directories and hardware outside the Git write scope.
 
 ## Preview and run
 
@@ -310,6 +324,14 @@ or `DF_ATTEMPT` settings.
 
 ## Retries, restarts, and safe recovery
 
+Runs, Assignments and idle escalation notices identify exhausted jobs by
+attempt and candidate revision when available. Read the final review.
+If code changes are required, preserve the old job and request a scoped
+successor from the retained candidate. Confirm file access, check the
+new revision and obtain independent review. Use [evidence re-review](#evidence-re-review)
+only for an authorized dispute on unchanged code. Track independent work
+with a [scheduling clearance](df-channel.md#track-a-scheduling-clearance).
+
 The controller records its resolved `DF_DOCS` as `docs_root` in flow state.
 Batch retries and stage repairs use that directory to check local journals
 alongside catalog entries for the group. For older states without this field,
@@ -369,8 +391,8 @@ and runs every configured phase once at the final combined commit. All merged
 members reach `verified` together after every pinned receipt passes and the
 integration checkout still has that commit.
 
-Worker failures and a review `REPAIR` verdict can relaunch the worker, within
-the `max_attempts` bound. A capacity-related worker launch failure can switch
+Ordinary worker failures and a review `REPAIR` verdict can relaunch the worker
+within the `max_attempts` bound. An approved plan can allow one alternative below. A capacity-related worker launch failure can switch
 from Codex model `gpt-6.2-sol` to `gpt-6-luna`. Failed integration
 verification, review launch failure, malformed review verdict, exhausted
 attempts, or helper errors block the job with a reason. A flow state in
@@ -413,6 +435,156 @@ Submissions through custom queue helpers require manual reconciliation after
 an interruption. Failed checks retain the owner and verification evidence for
 repair. Changing the batch size applies when the slot next opens.
 
+### Recover within an approved plan
+
+The lane owner can prepare a technical alternative for any approved independent
+job before its first dispatch. Record the approved plan, constraints, fallback
+and exact files in the brief. Pin its bytes with `sha256sum "$brief"` and add
+these fields to the job, replacing the example digest with the actual one.
+
+```json
+{
+  "write_scope": ["src/catalog.py", "tests/test_catalog.py"],
+  "plan_recovery": {
+    "plan": "Catalog milestone 2, section 4",
+    "strategy": "Use the existing normalized lookup and exercise it with the approved fixtures.",
+    "brief_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+}
+```
+
+Use a clean linked `task/` branch in the integration repository and list
+individual files. A directory grants no recursive permission. Approval,
+independence, dependencies, leases and normal admission checks still apply.
+The brief and strategy are part of the task definition. Leave existing
+started jobs unchanged.
+
+DF records one `plan_repair` on a failed pinned candidate check or a reviewer
+REPAIR at the normal limit. A preflight conflict on a single candidate can use
+the same allowance early when every conflict is in scope. The worker merges
+the pinned integration tip on its own branch. DF checks the branch, ancestry,
+brief and changed files before accepting a candidate. The worker gets a new
+retry journal, no paid capacity fallback, a fresh check and independent review.
+The original candidate, run, receipt and failure evidence remain in state.
+A second failure, changed scope or ambiguous launch stops automatic recovery.
+Batch conflicts and failed integration verification keep their existing rules.
+No previously blocked job is reopened.
+
+When a distinct replacement takes over, the lane owner may add a top-level
+`"superseded_by": {"catalog-old": "catalog-replacement"}`. Keep both jobs.
+Link each predecessor directly to the latest replacement. A fresh heartbeat
+can move released no-commit or retry-limit failures to history once the
+successor has a run. A held job, uncertain handoff, lease, integration owner
+or unresolved dependent keeps the failure visible. The old job stays blocked
+in the journal and never supplies dependency evidence. Remove the link to
+restore it to the active list. For work outside the approved plan, use
+the owner inbox and keep independent jobs moving.
+
+### Withdraw a reviewed candidate
+
+Use this when the owner cancels a reviewed change before staging. A hold
+by itself leaves the job waiting and its files reserved. Keep the approved
+job in the manifest with a literal `blocked: true` and preserve its branch.
+Confirm that no other job depends on the candidate. Record the owner's
+cancellation and its scope separately from any replacement approval.
+
+From the controller's working directory with its original project environment,
+preview the exact candidate using its full commit and passing branch check ID.
+
+```sh
+df-withdraw-reviewed MANIFEST --job NAME --attempt N --revision FULL_SHA \
+  --check CHECK_ID --reason "Owner decision and why this candidate is obsolete"
+```
+
+Match the preview to the approved cancellation. Coordinate a quiet stop,
+save the unit settings, manifest and flow state, and repeat the same command
+with `--apply`. The command requires the controller lock. Stop on any
+mismatch in the job, checkout, review, lease or check evidence. Resolve
+active work, dependent jobs and missing evidence before trying again.
+
+Restore the controller with its original settings, even if the command
+refuses the withdrawal. Check the fresh heartbeat and saved job. The
+reviewed branch and journal remain available. Confirm that only this
+job's lease was released. The cancelled change supplies no delivery or
+dependency evidence. Schedule any replacement separately.
+
+### Release a reviewed job delivered inside another job
+
+A later job can be built on a held candidate, or another branch can take it
+in, and that work is then verified and merged. The held job has nothing left
+to stage, but its lease keeps its files reserved. `df-release-included` ends
+it when all of this is proven:
+
+- The job is approved, under a literal `blocked: true`, at reviewed stage with
+  no stage, batch, repair or recovery history, and matches the given pins.
+- Its branch check passed on that commit. Its independent read-only review
+  passed, and the reviewer's brief named that commit.
+- The given verified head has a passed `verify` receipt of this repository for
+  exactly that commit, from a built-in queue driver, with its `run.log` still
+  beside it. A head with the same files but another hash needs its own receipt,
+  so name the commit that was verified.
+- The candidate's commit is an ancestor of that head, and the head is an
+  ancestor of local `main` and of this lane's integration branch. Equal content
+  does not count. If the lane has not taken in local `main` yet, let it
+  synchronize first.
+- Both checkouts are clean, with no peer work on them and no recovery
+  authorization pending for the job.
+- The whole lane is quiet: no job is being worked on, checked, reviewed or
+  integrated, and no launch, writer or queue job of the lane is pending. This
+  holds for a preview too, so a preview on a busy lane is refused.
+
+From the controller's working directory with its original project environment
+(the saved lease records that directory), preview the exact pins.
+
+```sh
+df-release-included MANIFEST --job NAME --attempt N --revision FULL_SHA \
+  --check CHECK_ID --verified-head FULL_HEAD_SHA --verify VERIFY_ID
+```
+
+The preview takes short locks and writes nothing. Coordinate a quiet stop, save
+the unit settings, manifest and flow state, and repeat the same command with
+`--apply`. Then restore the controller with its original settings. A refusal
+changes nothing, and an ended job is refused on a second run.
+
+The job becomes `verified` at the given head. Its record keeps
+`reviewed_revision`, `candidate_check_id`, `inclusion_revision` and the full
+evidence in `inclusion`. Only its own lease is released. Jobs in the lane that
+depend on it can start, and another lane can pin the verified head with
+`requires_verified`. The record has no `merge_revision` and no
+`integration_checks`, because the job was never merged or verified by itself.
+`df-close --verified-flow`, assignment reconciliation in `df-retire` and
+`verified_batches` in a merge queue therefore refuse it. The run journal stays
+open until it is closed with its own evidence. Integration repairs end through
+`included_repairs` instead.
+
+Afterwards the ended job can leave the manifest, once no job there depends on
+it. A peer lane that pins the reviewed commit in `requires_verified` shows
+`revision mismatch` and keeps waiting. Change its pin to the verified head.
+
+### Close a stopped worker before starting a replacement
+
+A scheduling hold on a failed launch can leave a job in `repair` with its
+write lease. A successor link alone cannot release that lease. If the owner
+has ended the old assignment, the lane can close it at its spent attempt
+count through the existing limit check. This limit affects the entire flow.
+Use this procedure only on an otherwise idle lane with refill paused.
+
+1. Hold the replacement. Verify the held failed worker with the
+   `--allow-idle-waits` drain checks below. Require the current clean base,
+   a confirmed nonzero exit, no candidate, no pending writer, no reserved
+   retry, no alternative plan and no other work eligible for dispatch.
+2. Save the original manifest. On a private copy set `max_attempts` to the
+   old worker's spent count and remove just its scheduling hold in the same
+   edit. Run `df-flow COPY --dry-run` from the controller working directory.
+   Require `Block OLD (attempt limit reached)`, the successor still held
+   and zero launches. Stop on any mismatch or competing manifest update.
+3. Publish that exact copy atomically. Confirm the old job is terminally
+   blocked, its attempt and run unchanged and its lease gone. Restore the
+   previous limit before admitting any work. Preserve unrelated holds.
+4. Admit the separately approved replacement through normal checks. Verify
+   the new journal and the `superseded_by` heartbeat. An extra manifest
+   hold on the terminal predecessor keeps it visible. Preserve both records.
+
 ### Resume a repair blocked by dependency validation
 
 Older controllers could report `repair evidence changed (...: job dependencies must already be verified)`
@@ -439,6 +611,12 @@ final `verify`. Every phase through the failure needs a saved queue receipt
 with a distinct ID pinned to that head. Each earlier receipt must record a
 pass. The durable failed queue receipt must match the integration checkout,
 and every batch member must record the owner's block reason.
+
+A batch test stopped by `pwq cancel` can also admit an approved
+`repair_for` worker. The saved test submission key, queue home and
+interrupted result must agree with the completed queue receipt, which
+records `interrupted` and `cancelled`. The usual merge, checkout and earlier
+passing phase checks still apply.
 
 For line counts and path overlap, DF can disregard leases held by same-flow
 jobs outside that batch whose pinned candidates are waiting in `stage` with
@@ -495,6 +673,12 @@ phase through the failure, in order, with distinct queue IDs pinned to the
 failed integration revision. Earlier phases must have passed and the last
 summary must match the supplied failed receipt. Partial merges, uncertain
 launches and fixes already in the batch are refused.
+
+For an operator-cancelled batch test, use its exact queue ID in the same
+manual command after the repair passes independent review. Cancellation
+leaves the batch blocked until manual repair preparation. Manifest
+authorizations for automatic stage repair and `df-retry-verify` apply to
+failed receipts.
 
 The owner keeps the failed receipt and original batch evidence under
 `stage_repair`. Each original member keeps its review, merge and candidate
@@ -609,7 +793,7 @@ the integration checkout: it records the task branch claim and adds its own
 `blocked` or `verified` status comment. It does not mark the backlog item
 accepted or delivered.
 
-Only with explicit spending approval, set `"openai_capacity_fallback": true` in the manifest.
+For DemoGame set `"openai_capacity_fallback": true` in the manifest.
 This opts Codex workers and reviewers into one Sonnet 5.5 API attempt at
 xhigh effort with a $5 cap after a confirmed capacity failure. The default
 is off. For individual Codex launches use `--openai-capacity-fallback`.
@@ -701,6 +885,13 @@ admission if the saved scope and approval match, the check passed on the
 clean task HEAD, and there is no sync, stage, handoff, writer or pending
 queue work. Run from the controller's working directory so relative lease
 paths resolve identically. DF checks the integration checkout lock as well.
+A single held repair after a worker failure also qualifies when the manifest
+has a literal `blocked: true`, the scheduler and heartbeat agree on that hold,
+and the exact approved lease and clean task revision still match. DF requires
+one worker start and a matching failed, nonzero exit in the attempt journal.
+An incomplete or ambiguous launch, active writer or pending queue job prevents
+reload. Strict drain still rejects either retained lease.
+
 It reports `Controller quiescent
 for reload.` when parked work remains and `Controller drained.` for a full drain.
 
@@ -715,13 +906,94 @@ and queue environment. The JSON report gives the failed stage's owner, full
 queue receipt ID, revision, blocked phase and recorded failure. The
 `quiescent` field reports whether DF could confirm the current approvals,
 checkout and merge pins, leases, fresh heartbeat, journal and queue
-occupancy. A staged automatic repair prevents quiescence when it can run
+occupancy. It also checks operator-cancelled batch tests with the same
+saved submission and receipt requirements as manual repair. A staged
+automatic repair prevents quiescence when it can run
 against the failed receipt. When evidence is busy, changed, or uncertain,
 `quiescent` is false and `reason` identifies the first check that failed.
+
+An unrelated approved and independently reviewed job may be waiting to
+stage under a literal `blocked: true` hold. The status check can recognize
+that wait when the heartbeat, lease and clean task revision agree. The
+hold still prevents staging. Leave the lease in place. The failed owner
+and batch members must still satisfy their existing approval checks.
 
 The command exits zero when it produces a report and nonzero when it cannot
 identify a saved blocked stage. The stage failure and its leases stay in
 effect. Recheck live state and coordinate any restart or repair separately.
+
+## Release a blocked stage already on main
+
+To release a blocked single-job stage already merged into local main,
+stop its controller and archive the manifest and state. Remove obsolete
+dependent jobs and recovery instructions from the manifest first. Preview
+`df-retire-stage MANIFEST --job NAME --head FULL_SHA` with the exact integration
+merge ID. For rewritten receipts, add `--commit-map FILE` with trusted old
+and new Git IDs. Repeat with `--apply` after checking the preview. The tool
+checks the merge parents, ancestry, leases and queue receipts. It keeps the
+blocked outcome and batch evidence without granting verification. Remove
+the retired job from the manifest before restarting the controller.
+
+Each line of the optional mapping contains two whitespace-separated commit
+IDs. The map only translates receipt revisions. Git must still prove that
+the current integration merge is an ancestor of local main. A failed check
+remains failed. This command never merges code or deletes a worktree.
+
+## Archive jobs removed from a manifest
+
+If an older controller reused an archived name and state loading reports
+`invalid job archive`, remove the reused name from the manifest first.
+Preview `df-archive-jobs MANIFEST --repair-duplicate NAME` on a copy.
+After the lane is quiet and its controller is stopped, preview again on the
+original and append `--apply`. This mode removes only the named unleased
+`ready` record with reason `existing run NAME`, zero attempts, no revision
+and no extra fields. It preserves the archive and prints the backup path.
+Check the flow with `df-flow MANIFEST --dry-run` before restarting with
+current code. Use a fresh name for any new assignment.
+
+With the controller stopped, preview `df-archive-jobs MANIFEST` to count
+terminal or never-started records omitted from the manifest. Check that
+other lanes no longer need these jobs as prerequisites before repeating
+with `--apply`. Archived names cannot be reused. History stays available
+to worktree safety checks. Run catalog entries are managed separately.
+
+## Retire a lane
+
+Confirm delivery or handoff of the remaining jobs and designate an owner
+for any unmerged integration work. Remove superseded jobs and spent recovery
+entries from the manifest only after reviewing their evidence. Leave verified
+jobs in place. Use the same state, journal and queue environment as the
+controller. Preview first, then apply with explicit operator approval.
+
+```sh
+df-flow MANIFEST --retire-lane
+df-flow MANIFEST --retire-lane --apply
+```
+
+The preview reports the group, job count, any parked `main_sync` and
+`ready` or `retired`. A refusal names the blocker and exits nonzero. Resolve
+it before retrying. An idle lane with pending jobs cannot retire. A parked
+sync conflict may remain only with confirmed pins. Retirement never approves
+a resolution, edits the manifest, merges branches or removes worktrees.
+
+Apply sends a 20-second request specific to the current watch process and
+manifest. Between ticks the controller rechecks the drain, including leases,
+the integration stage, journal and verification handoffs and group queue
+receipts. It stops
+heartbeat publication, records the final timestamp in `retired.json` beside
+`state.json` and exits cleanly. The request and decision remain in
+`retire-request.json`. If interrupted, repeat the preview to check the outcome.
+Repeated application to an already retired lane is harmless.
+
+The updated project supervisor recognizes the marker automatically. After
+the final heartbeat ages past 15 seconds, check Assignments, Outside flow
+and the next supervisor cycle. The relay and other controllers stay running.
+Older watch controllers and project supervisors need a coordinated reload to
+use this procedure. Avoid service policies that restart on a clean exit.
+For authorized reactivation, review the manifest and sync pins, archive
+`retired.json` outside the flow directory and start the controller as usual.
+Keep the state, heartbeat, journal and receipts. Check that the lane is in
+the project supervisor's configured list and has a fresh heartbeat.
 
 ## Supervisor heartbeat and draft recovery
 
@@ -810,6 +1082,13 @@ review brief and a separate output directory. Wait for a valid verdict in
 the new journaled result before spending the one recheck. Never rewrite a
 verdict or use this path to override a rejection.
 
+### Recover a worker rejected before launch
+
+A merge base rejection at attempt zero can survive synchronization.
+Follow the [guarded first admission procedure](df-recover-handoff.md#attempt-zero-after-git-synchronization)
+to verify the original approval and absence of dispatch evidence. Keep
+the original job and reserve `retry_workers` for positive attempts.
+
 ### Retry an unchanged worker
 
 A worker that exited successfully without a new commit can retry within
@@ -841,6 +1120,11 @@ and a REPAIR that exhausted the worker attempt budget. DF requires the
 original clean linked checkout and pinned SHA, a completed review with
 REPAIR feedback, and a passing candidate check receipt from the original
 run verified through the canonical `pwq`. Uncertain dispatches are ineligible.
+
+When the flow has saved a REPAIR report path, DF matches it to exactly one
+original reviewer launch in the candidate run. A separate pair review with
+its own report can follow that rejection. Its verdict cannot authorize
+staging. Missing or ambiguous matches leave the authorization unused.
 
 The same opt-in also covers a completed read-only review whose sole final
 verdict was `**VERDICT: PASS**`. DF checks the original report and requires

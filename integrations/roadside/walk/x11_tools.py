@@ -1,8 +1,8 @@
 """Where the X11 input and capture helpers (`xinput.py`, `capture.sh`) are.
 
 They are agentic-tooling's `media/x11-app-screenshot`, a general tool this repository does not own:
-`X11_APP_SCREENSHOT` names the folder, else the installed local copy, else an optional local copy
-under `extras/`. Run as a script it prints the folder (for walk.sh).
+`X11_APP_SCREENSHOT` names the folder, else the installed agentic-tooling copy, else the snapshot
+the standalone ZIP carries under `extras/`. Run as a script it prints the folder (for walk.sh).
 """
 import os
 from pathlib import Path

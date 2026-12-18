@@ -44,6 +44,22 @@ class RegistryTests(unittest.TestCase):
         from dark_factory.registry import RunRegistry
         return RunRegistry(self.state / "dark-factory")
 
+    def test_completed_assignment_is_history_without_delivery_or_rework(self):
+        from dark_factory.registry import RunCatalog, read_run
+
+        registry = self.registry()
+        store = make_run(self.root / "merged", "merged")
+        registry.register(store.root)
+        state = read_run(store.root)
+        state["tasks"]["task"].update(status="completed", writer_pending=False,
+                                      rework_request={"reason": "old request"})
+        with patch("dark_factory.registry.read_run", return_value=state):
+            row = RunCatalog(registry, store.root).describe_run(registry.records()[0])
+        self.assertEqual(row["state"], "history")
+        self.assertEqual(row["delivered"], 0)
+        self.assertEqual(row["tasks"][0]["rework"], [])
+        self.assertNotIn("completed", row["tasks"][0])
+
     def test_fresh_home_is_private_even_with_group_umask(self):
         previous = os.umask(0o002)
         try:
@@ -51,6 +67,121 @@ class RegistryTests(unittest.TestCase):
                 self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
         finally:
             os.umask(previous)
+
+    def test_successor_needs_a_matching_live_heartbeat_for_assignments_and_runs(self):
+        from dark_factory.monitor import flow_snapshot
+        from dark_factory.registry import RunCatalog
+
+        registry = self.registry()
+        group = "suite-agent1"
+        destination = self.root / "integration"
+        store = make_run(self.root / "old", "old", "old", git_destination=destination,
+                         project_group={"id": group, "name": "Suite"})
+        store.append(dict(type="block", task_id="old", attempt_id="attempt",
+                          reason="Stopped", confirmed_stopped=True))
+        registry.register(store.root)
+        catalog = RunCatalog(registry, self.root / "old")
+        lane = registry.root / "flows" / group
+        lane.mkdir(parents=True)
+        jobs = {"old": dict(phase="blocked", run_name="old", attempt=1,
+                            reason="worker exited without a new commit"),
+                "new": dict(phase="working", run_name="new", attempt=1)}
+        state = dict(group=group, integration=str(destination), jobs=jobs)
+        beat = dict(group=group, event="heartbeat", timestamp=int(time.time()),
+                    manifest_job_ids=["old", "new"], superseded_by={"old": "new"})
+        for heartbeat, record, archived in ((beat, state, True), (beat | dict(timestamp=1), state, False),
+                                             (beat, state | dict(leases={"old": {}}), False)):
+            (lane / "state.json").write_text(json.dumps(record))
+            (lane / "heartbeat.json").write_text(json.dumps(heartbeat))
+            with patch.dict(os.environ, self.env):
+                snapshot, = flow_snapshot()
+                if archived:
+                    self.assertEqual(snapshot["assignments"], ["new"])
+                elif snapshot["assignments"] is not None:
+                    self.assertIn("old", snapshot["assignments"])
+            row, = catalog.describe()["runs"]
+            self.assertEqual(row["state"], "history" if archived else "waiting")
+
+    def test_withdrawn_review_leaves_assignments_and_waiting_only_with_matching_evidence(self):
+        from dark_factory.monitor import flow_snapshot
+        from dark_factory.registry import RunCatalog
+
+        registry = self.registry()
+        group = "suite-agent1"
+        destination = self.root / "integration"
+        store = make_run(self.root / "old", "old", "old", git_destination=destination,
+                         project_group={"id": group, "name": "Suite"})
+        store.append(dict(type="block", task_id="old", attempt_id="attempt",
+                          reason="Stopped", confirmed_stopped=True))
+        registry.register(store.root)
+        catalog = RunCatalog(registry, self.root / "old")
+        lane = registry.root / "flows" / group
+        lane.mkdir(parents=True)
+        beat = dict(group=group, event="heartbeat", timestamp=int(time.time()), manifest_job_ids=["old"])
+        (lane / "heartbeat.json").write_text(json.dumps(beat))
+        evidence = dict(group=group, job="old", attempt=1, revision="a"*40, check="b"*32,
+                        reason="cancelled", journal="/run/events.json", lease={"paths": ["file"]},
+                        review_launch="review", time=70, previous_updated=60)
+        job = dict(phase="blocked", run_name="old", attempt=1, reason="owner withdrew reviewed candidate",
+                   job_id=evidence["check"], revision=evidence["revision"], withdrawal=evidence, updated=70)
+        for changes, other in [({}, {}), ({"revision": "c"*40}, {}), ({"uncertain_dispatch": True}, {}),
+                               ({"withdrawal": {}}, {}), ({}, {"leases": {"old": {}}}),
+                               ({}, {"stage_owner": "old"}), ({}, {"stage_batch": {"members": ["old"]}})]:
+            state = dict(group=group, integration=str(destination), jobs={"old": job | changes}, **other)
+            (lane / "state.json").write_text(json.dumps(state))
+            archived = not changes and not other
+            with patch.dict(os.environ, self.env):
+                snapshot, = flow_snapshot()
+                self.assertEqual(snapshot["assignments"], [] if archived else ["old"])
+            row, = catalog.describe()["runs"]
+            self.assertEqual(row["state"], "history" if archived else "waiting")
+
+    def test_explicit_retirement_preserves_history_and_never_masks_a_disconnection(self):
+        from dark_factory.monitor import flow_snapshot
+        from dark_factory.registry import RunCatalog
+
+        registry = self.registry()
+        group = "suite-agent1"
+        destination = self.root / "integration"
+        store = make_run(self.root / "old", "old", "old", git_destination=destination,
+                         project_group={"id": group, "name": "Suite"})
+        store.append(dict(type="block", task_id="old", attempt_id="attempt",
+                          reason="Stopped", confirmed_stopped=True))
+        registry.register(store.root)
+        catalog = RunCatalog(registry, self.root / "old")
+        lane = registry.root / "flows" / group
+        lane.mkdir(parents=True)
+        jobs = {"old": dict(phase="blocked", run_name="old", attempt=1), "done": dict(phase="verified")}
+        state = dict(group=group, integration=str(destination), jobs=jobs)
+        stamp = int(time.time()) - 60
+        beat = dict(group=group, event="heartbeat", timestamp=stamp, manifest_job_ids=["done"])
+        marker = dict(group=group, last_heartbeat=stamp)
+
+        def check(retired, *, record=state, heartbeat=beat, notice=marker):
+            (lane / "state.json").write_text(json.dumps(record))
+            (lane / "heartbeat.json").write_text(json.dumps(heartbeat))
+            if notice:
+                (lane / "retired.json").write_text(json.dumps(notice))
+            with patch.dict(os.environ, self.env):
+                self.assertEqual(len(flow_snapshot()), 0 if retired else 1)
+            row, = catalog.describe()["runs"]
+            self.assertEqual(row["state"], "outside" if retired else "waiting")
+
+        check(False, notice=None)
+        check(True)
+        check(False, notice=marker | dict(group="another"))
+        check(False, heartbeat={})
+        check(False, heartbeat=beat | dict(blockers={"old": "blocked"}))
+        check(False, heartbeat=beat | dict(blocked_stage_id="stage"))
+        check(False, heartbeat=beat | dict(timestamp=stamp + 1))
+        check(False, heartbeat=beat | dict(manifest_job_ids=["old"]))
+        check(False, heartbeat=beat | dict(manifest_job_ids=[None]))
+        check(False, record=state | dict(stage_owner="old"))
+        check(False, record=state | dict(leases={"old": {}}))
+        check(False, record=state | dict(jobs=jobs | {"new": dict(phase="working")}))
+        check(False, record=state | dict(jobs=jobs | {"new": dict(phase="ready", in_flight=True)}))
+        check(False, record=state | dict(jobs=jobs | {"old": jobs["old"] | dict(uncertain_dispatch=True)}))
+        check(False, heartbeat=beat | dict(timestamp=int(time.time()), manifest_job_ids=["old"]))
 
     def test_catalog_separates_waiting_from_managed_and_outside_runs(self):
         from dark_factory.registry import RunCatalog

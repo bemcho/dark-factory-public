@@ -1,0 +1,8 @@
+[Unit]
+Description=Dark Factory cleanup of delivered task worktrees across registered repositories
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/flock --no-fork "%t/df-retire.lock" "%Y/df-retire" --all --apply
+Nice=15
+IOSchedulingClass=idle

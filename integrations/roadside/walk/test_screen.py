@@ -17,7 +17,7 @@ class ScreenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tools = {"Xvfb": XVFB, "xdpyinfo": f"#!/bin/sh\nexit {0 if display_up else 1}\n",
-                     "pgrep": "#!/bin/sh\nexit 1\n", "awk": "#!/bin/sh\nexit 0\n",  # a free GPU slot
+                     "pgrep": "#!/bin/sh\nexit 1\n", "awk": "#!/bin/sh\necho 67108864\n",  # a free GPU slot
                      "capture.sh": "#!/bin/sh\n", "xinput.py": ""}
             for name, text in tools.items():
                 (root / name).write_text(text)

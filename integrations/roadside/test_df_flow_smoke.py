@@ -59,9 +59,8 @@ class FlowFixture:
 
         self.kit = self.root / "factory" / "integrations" / "roadside"
         self.kit.mkdir(parents=True)
-        for name in ("df-flow", "df-pool", "df_common.py", "df_flow.py", "df_actions.py",
-                     "df_stage.py", "df_resources.py", "df_sync.py", "df_heartbeat.py"):
-            shutil.copy2(KIT / name, self.kit / name)
+        for source in (KIT / "df-flow", KIT / "df-pool", *KIT.glob("df_*.py")):
+            shutil.copy2(source, self.kit / source.name)
         shutil.copytree(REPO / "dark_factory", self.root / "factory" / "dark_factory",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         self.calls = self.root / "boundary-calls.jsonl"
@@ -509,6 +508,82 @@ class LocalMainSyncTests(unittest.TestCase):
 
 
 class FlowLifecycleTests(unittest.TestCase):
+    def test_retire_live_lane(self):
+        fx = FlowFixture(self)
+        fx.configure(jobs=[])
+        command = [str(fx.kit / "df-flow"), str(fx.manifest)]
+        folder = fx.state_path.parent
+        controller = subprocess.Popen([*command, "--watch"], env=fx.env, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.PIPE, text=True)
+        self.addCleanup(controller.stderr.close)
+        self.addCleanup(controller.wait, timeout=5)
+        self.addCleanup(controller.terminate)
+        deadline = time.monotonic() + 10
+        while not (fx.state_path.exists() and (folder / "heartbeat.json").exists()):
+            if controller.poll() is not None:
+                self.fail(controller.stderr.read())
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+
+        def cli(*args, ok=True):
+            result = subprocess.run([*command, *args], env=fx.env, capture_output=True, text=True, timeout=25)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+            return json.loads(result.stdout) if ok else result.stderr
+
+        source = fx.manifest.read_bytes()
+        self.assertEqual(cli("--retire-lane")["status"], "ready")
+        self.assertFalse((folder / "retire-request.json").exists())
+        self.assertIsNone(controller.poll())
+        self.assertEqual(cli("--retire-lane", "--apply")["status"], "retired")
+        self.assertEqual(controller.wait(timeout=5), 0)
+        beat = json.loads((folder / "heartbeat.json").read_text())
+        marker = json.loads((folder / "retired.json").read_text())
+        self.assertEqual(marker, dict(group="fixture-group", last_heartbeat=beat["timestamp"]))
+        self.assertEqual(cli("--retire-lane", "--apply")["status"], "retired")
+        restarted = subprocess.run([*command, "--once"], env=fx.env, capture_output=True, text=True, timeout=5)
+        self.assertIn("retired", restarted.stdout)
+        self.assertEqual(fx.manifest.read_bytes(), source)
+        self.assertFalse(fx.calls.exists())
+
+    def test_watching_controller_consumes_only_the_authorized_attempt(self):
+        fx = FlowFixture(self)
+        fx.env["FLOW_FIXTURE_UNCHANGED_WORKER"] = "1"
+        fx.implementation_until("blocked")
+        beat = fx.state_path.with_name("heartbeat.json")
+        beat.unlink(missing_ok=True)
+        controller = subprocess.Popen([str(fx.kit / "df-flow"), str(fx.manifest), "--watch"],
+                                      env=fx.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(controller.stderr.close)
+        self.addCleanup(controller.wait, timeout=20)
+        self.addCleanup(fx.manifest.touch)
+        self.addCleanup(controller.terminate)
+
+        def until(condition):
+            deadline = time.monotonic() + 25
+            while not condition():
+                if controller.poll() is not None:
+                    self.fail(controller.stderr.read())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+
+        until(beat.exists)
+        self.assertEqual(len(fx.calls_read()), 1)
+        manifest = json.loads(fx.manifest.read_text())
+        manifest["retry_workers"] = {"implementation": 1}
+        new = fx.manifest.with_suffix(".new")
+        new.write_text(json.dumps(manifest))
+        new.replace(fx.manifest)
+
+        def stopped_again():
+            job = json.loads(fx.state_path.read_text())["jobs"]["implementation"]
+            return job["attempt"] == 2 and job["phase"] == "blocked"
+
+        until(stopped_again)
+        stamp = beat.stat().st_mtime_ns
+        until(lambda: beat.stat().st_mtime_ns > stamp)
+        self.assertEqual([call["argv"][0] for call in fx.calls_read()],
+                         ["implementation", "implementation-retry-2"])
+
     def test_exact_worker_retry_reuses_checkout_and_honors_corrected_scope(self):
         fx = FlowFixture(self)
         fx.env["FLOW_FIXTURE_UNCHANGED_WORKER"] = "1"
@@ -595,6 +670,31 @@ class FlowLifecycleTests(unittest.TestCase):
         self.assertEqual(journal.read_bytes(), original_events)
         self.assertEqual([call["argv"][0] for call in fx.calls_read()],
                          ["named-first-run", "implementation-retry-2", "implementation-retry-3"])
+
+    def test_plan_alternative_gets_its_own_check_review_and_verification(self):
+        import hashlib
+        fx = FlowFixture(self)
+        fx.git(fx.cwd, "branch", "-m", "task/implementation")
+        worker = fx.kit / "df-task"
+        worker.write_text(worker.read_text().replace("flow/implementation", "task/implementation")
+                          .replace('"worker result', 'name + " worker result'))
+        job, = json.loads(fx.manifest.read_text())["jobs"]
+        job.update(write_scope=["fixture-result.txt"],
+                   plan_recovery=dict(plan="Test fixture", strategy="Reuse existing helper",
+                                      brief_sha256=hashlib.sha256(fx.brief.read_bytes()).hexdigest()))
+        fx.configure(jobs=[job], max_attempts=1)
+        fx.env["FLOW_FIXTURE_VERDICT"] = "REPAIR"
+        fx.implementation_until("reviewing")
+        fx.env["FLOW_FIXTURE_VERDICT"] = "PASS"
+        final = fx.implementation_until("verified")
+        self.assertEqual(final["attempt"], 2)
+        self.assertEqual(final["plan_repair"]["run"], "implementation")
+        self.assertEqual(final["plan_repair"]["cause"], "review")
+        self.assertEqual(final["run_name"], "implementation-retry-2")
+        calls = fx.calls_read()
+        self.assertEqual(sum(call["boundary"] == "reviewer" for call in calls), 2)
+        self.assertEqual(sum(call.get("action") == "check" for call in calls), 3)
+        self.assertEqual(fx.git(fx.project, "rev-parse", "main"), fx.main_before)
 
     def test_worker_review_merge_and_all_queue_phases_reach_verified(self):
         fx = FlowFixture(self)
@@ -777,6 +877,39 @@ class FlowLifecycleTests(unittest.TestCase):
         self.assertEqual(sum(call["boundary"] == "reviewer" for call in fx.calls_read()), 2)
         self.assertEqual(fx.git(fx.cwd, "rev-parse", "HEAD"), blocked["revision"])
         self.assertEqual(fx.integration_actions(), [])
+
+    def test_pair_pass_does_not_replace_repair_feedback_or_the_fresh_review(self):
+        fx = FlowFixture(self)
+        fx.env.update(FLOW_FIXTURE_UNCHANGED_REPAIR="1", FLOW_FIXTURE_VERDICT="REPAIR")
+        blocked = fx.implementation_until("blocked")
+        self.assertEqual(blocked["reason"], "worker exited without a new commit")
+        original = Path(blocked["feedback"])
+        store = RunStore(original.parent / "run")
+        pair = original.with_name("pair.md")
+        pair.write_text("Pair only.\nVERDICT: PASS\n")
+        end = {"outcome": "exited", "exit_code": 0, "seconds": 0, "report": str(pair)}
+        for phase, details in (("start", {}), ("end", end)):
+            store.append({"type": "progress", "task_id": "implementation", "attempt_id": "implementation-attempt-1",
+                          "message": "additional pair review",
+                          "launch": {"id": "pair", "phase": phase, "role": "reviewer", "label": "pair review",
+                                     "sandbox": "read-only", **details}})
+
+        fx.configure(rereview_candidates={"implementation": 2})
+        rejection = original.read_text()
+        original.write_text("Different outcome.\nVERDICT: PASS\n")
+        self.assertEqual(fx.tick()["jobs"]["implementation"], blocked)
+        original.write_text(rejection)
+        reviewing = fx.implementation_until("reviewing")
+        self.assertEqual(reviewing["rereviewed_attempt"], 2)
+        self.assertEqual(fx.integration_actions(), [])
+        reviewers = [call["argv"] for call in fx.calls_read() if call["boundary"] == "reviewer"]
+        self.assertEqual(len(reviewers), 2)
+        self.assertIn("--label=flow-evidence-review-2", reviewers[-1])
+        brief = next(Path(arg.split("=", 1)[1]) for arg in reviewers[-1] if arg.startswith("--brief="))
+        self.assertIn(str(original), brief.read_text())
+        self.assertNotIn(str(pair), brief.read_text())
+        staged = fx.implementation_until("verify")
+        self.assertEqual(fx.git(fx.integration, "rev-parse", staged["revision"] + "^2"), blocked["revision"])
 
     def test_rereview_fails_closed_for_invalid_evidence_and_unconfirmed_fresh_review(self):
         fx = FlowFixture(self)

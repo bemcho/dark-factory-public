@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Release an unstarted worker handoff blocked by an ambiguous Git merge base."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
@@ -16,7 +16,7 @@ sys.dont_write_bytecode = True
 
 import df_flow as flow  # noqa: E402
 import df_actions as actions  # noqa: E402
-from df_recovery import approved_job  # noqa: E402
+from df_recovery import approved_job, require_quiescent  # noqa: E402
 from df_stage import staging_lock  # noqa: E402
 from dark_factory.promotion import _git, _git_layout, _require_quiet  # noqa: E402
 from dark_factory.registry import read_run  # noqa: E402
@@ -340,7 +340,7 @@ def run_name_conflict(folder, name):
     return folder.endswith(f"-{name}-factory") or (dated and name.endswith(f"-{dated[1]}"))
 
 
-def validate_run_evidence(registry, docs, reports, state, job, name):
+def validate_run_evidence(registry, docs, reports, state, job, name, *, preview=False):
     # Consider older dates, empty reservations, dangling links and recognizable retry artifacts.
     group = state["group"]
     names = {name, job["name"]}
@@ -373,7 +373,7 @@ def validate_run_evidence(registry, docs, reports, state, job, name):
                 f"found registered run evidence: {path}")
     siblings = sibling_evidence(records, docs, reports, state, job["name"])
     for run in flow.group_runs(registry, docs, group):
-        require(not any(flow.occupied_slots(run)), "flow has an active launch or pending writer")
+        require(preview or not any(flow.occupied_slots(run)), "flow has an active launch or pending writer")
         for task, entry in run["tasks"].items():
             require(not matches(task) and Path(entry["spec"]["workspace"]).resolve() != Path(job["cwd"]),
                     "found journal evidence for the job or its checkout")
@@ -449,6 +449,64 @@ def recover(manifest_path, name, reason, *, confirmed_stopped, proof_path):
             flow.save_state(path, state)
 
 
+def readmit(args):
+    """Only a synchronous pre-dispatch failure can return to first admission."""
+    require(args.project and JOURNAL_ID.fullmatch(args.readmit_approval), "supply --project and a full approval ID")
+    if args.apply:
+        require(args.confirm_no_launcher and args.reason.strip(), "apply requires --confirm-no-launcher and --reason")
+    else:
+        require(not (args.confirm_no_launcher or args.reason), "offline attestation requires --apply")
+    manifest = flow.read_manifest(args.manifest)
+    group, name = manifest["group"], args.job
+    registry = flow.RunRegistry()
+    root = registry.root / "flows"
+    path = root / group / "state.json"
+    with (flow.controller_lock(registry, group) if args.apply else nullcontext()):
+        state = recovery_state(path, manifest)
+        record = state["jobs"].get(name, {})
+        require(record.keys() == {"phase", "reason", "attempt", "revision", "updated", "spec"}
+                and record["phase"] == "blocked" and record["attempt"] == 0 and not record["revision"],
+                "expected a pristine attempt-zero block without dispatch evidence")
+        require(name not in state.get("leases", {}) and name != state.get("stage_owner")
+                and name not in state.get("stage_batch", {}).get("members", []),
+                "job has a lease or belongs to the integration stage")
+        job = approved_job(manifest, state, name, record)
+        require(not job.get("plan_recovery") and not job.get("repair_for") and not job.get("run_name")
+                and name not in manifest.get("superseded_by", {}), "expected an original unsuperseded job")
+        if args.apply:
+            require_quiescent(state)
+            require_no_in_flight(state)
+        source, integration = Path(job["cwd"]), Path(manifest["integration"])
+        docs, reports = evidence_roots(source)
+        require(state.get("docs_root") == str(docs) and state.get("worktree_root") == str(source.parent),
+                "evidence roots differ from saved flow")
+        evidence = dict(approval=args.readmit_approval, project=args.project, blocked_at=record["updated"],
+                        brief_sha256=hashlib.sha256(Path(job["brief"]).read_bytes()).hexdigest(),
+                        blocked_reason=record["reason"], reason=args.reason)
+        with (staging_lock(source, blocking=False) if args.apply else nullcontext(),
+              staging_lock(integration, blocking=False) if args.apply else nullcontext(),
+              run_folder_lock(docs) if args.apply else nullcontext(),
+              registry.locked() if args.apply else nullcontext(),
+              flow.flow_state_lock(root) if args.apply else nullcontext()):
+            require(flow.integration_branch(manifest) == state["target"], "integration branch changed")
+            source_git, common = _git_layout(source)
+            require(source_git != common and _git_layout(integration)[1] == common
+                    and _git_layout(Path(job["destination"]))[1] == common, "job repository changed")
+            _require_quiet(source, integration)
+            validate_run_evidence(registry, docs, reports, state, job, name, preview=not args.apply)
+            revision, branch = actions.admission_pin(manifest, job, evidence)
+            require(flow.read_manifest(args.manifest) == manifest, "manifest changed during validation")
+            if args.apply:
+                require(flow.load_state(path, group) == state, "flow changed during validation")
+                now = int(time.time())
+                evidence.update(time=now, branch=branch, revision=revision, confirmed_no_launcher=True,
+                                integration_revision=_git(integration, "rev-parse", "HEAD"))
+                record.update(phase="ready", reason="", updated=now, revision=revision, admission_recovery=evidence)
+                flow.save_state(path, state)
+    action = "Returned to normal admission" if args.apply else "Preview only (offline checks still required)"
+    print(f"{action}: {name} on {branch} at {revision}, attempt 0")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("manifest", type=Path)
@@ -458,11 +516,18 @@ def main(argv=None):
                       help="emit read-only proof for the original running controller")
     mode.add_argument("--controller-proof", type=Path, metavar="FILE",
                       help="corroborate a captured proof before offline recovery")
+    mode.add_argument("--readmit-approval", metavar="ID", help="preview a pinned attempt-zero recovery")
+    parser.add_argument("--project", help="original owner approval channel for --readmit-approval")
+    parser.add_argument("--apply", action="store_true", help="apply the attempt-zero recovery offline")
     parser.add_argument("--reason", default="", help="operator reason recorded with the recovery evidence")
     parser.add_argument("--confirm-no-launcher", action="store_true",
                         help="attest that the stopped flow has no active or pending launcher")
     args = parser.parse_args(argv)
     try:
+        if args.readmit_approval is not None:
+            readmit(args)
+            return 0
+        require(not (args.project or args.apply), "--project and --apply require --readmit-approval")
         if args.capture_controller_pid is not None:
             require(not (args.confirm_no_launcher or args.reason), "recovery attestation is only for offline recovery")
             print(json.dumps(capture_controller_proof(args.manifest, args.job, args.capture_controller_pid),

@@ -1,5 +1,6 @@
 """Focused tests for df-flow's worker and review state transitions."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -90,6 +91,39 @@ class FlowActionsTests(unittest.TestCase):
                        driver="commands", phases={"check": {"needs": "build", "run": ["lint --all-targets"]},
                                                   "build": {"run": ["compile"]}})
         return state, receipt
+
+    def test_scoped_plan_alternative_pins_branch_brief_and_candidate(self):
+        task = self.wt / "linked"
+        self.git(self.repo, "worktree", "add", "-b", "task/fix", str(task))
+        brief = Path(self.job["brief"])
+        policy = dict(plan="Example plan", strategy="Use existing helper",
+                      brief_sha256=hashlib.sha256(brief.read_bytes()).hexdigest())
+        job = self.job | dict(cwd=str(task), write_scope=["tracked.txt"], plan_recovery=policy)
+        manifest = self.manifest | dict(openai_capacity_fallback=True)
+        with patch.object(df_actions, "launch_process") as launch:
+            entry = df_actions.advance(manifest, job, dict(phase="ready", attempt=0))
+            entry.update(attempt=3, run_name="job-one-retry-3")
+            df_actions.df_plan.reserve(entry, "review", feedback="fix it")
+            result = df_actions.advance(manifest, job, entry)
+            self.assertEqual(result["run_name"], "job-one-retry-4")
+            command = launch.call_args.args[0]
+            self.assertIn("--expected-branch=task/fix", command)
+            self.assertIn("--expected-head=" + self.head(task), command)
+            self.assertNotIn("--openai-capacity-fallback", command)
+            repair = next(Path(arg.split("=", 1)[1]) for arg in command if arg.startswith("--brief="))
+            self.assertIn(policy["strategy"], repair.read_text())
+            self.assertEqual(df_actions.advance(manifest, job, entry | result | dict(phase="repair"))["phase"],
+                             "blocked")
+            brief.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "brief changed"):
+                df_actions.advance(manifest, job, entry)
+            self.assertEqual(launch.call_count, 2)
+        brief.write_text("Implement a test change.\n")
+        (task / "other").write_text("outside")
+        self.git(task, "add", "other")
+        self.git(task, "commit", "-m", "out of scope")
+        with self.assertRaisesRegex(ValueError, "outside approved"):
+            df_actions.df_plan.checkout(manifest, job, entry, self.head(task))
 
     def test_ready_starts_detached_codex_worker_with_sol_high(self):
         with patch.object(df_actions, "launch_process") as popen:
@@ -266,6 +300,20 @@ class FlowActionsTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "pinned"):
                         df_actions.advance(self.manifest, self.job, state | changes)
         popen.assert_not_called()
+
+    def test_feedback_review_requires_one_original_launch_and_supports_log_result(self):
+        run = self.run_folder()
+        feedback = str(run / "result.md")
+        log = str(run / "events.jsonl")
+        review = ("first", "reviewer", log, {"log": log})
+        fresh = ("fresh", "reviewer", log, {"report": feedback, "label": "flow-evidence-review-2"})
+        self.add_launches(run, "job-one", [review, fresh])
+        _, record = df_actions._feedback_review(run, "job-one", feedback)
+        self.assertEqual(record["id"], "first")
+        for launches in ([fresh], [review, ("second", "reviewer", log, {"report": feedback})]):
+            self.add_launches(run, "job-one", launches)
+            with self.assertRaisesRegex(RuntimeError, "one prior review"):
+                df_actions._feedback_review(run, "job-one", feedback)
 
     def test_rereview_rejects_unsuccessful_or_writable_review_before_promotion(self):
         run = self.run_folder()

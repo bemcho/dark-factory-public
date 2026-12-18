@@ -43,6 +43,8 @@ class RefillTests(unittest.TestCase):
             self.assertEqual(ws.sent[-1]["method"], "turn/start")
             params = ws.sent[-1]["params"]
             self.assertEqual(params["threadId"], "supervisor")
+            self.assertIn("plan_recovery", params["input"][0]["text"])
+            self.assertIn("write_scope", params["input"][0]["text"])
             self.assertNotIn(event["group"], params["input"][0]["text"])
             self.assertIn(event["id"], params["input"][0]["text"])
 
